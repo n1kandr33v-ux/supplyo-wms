@@ -1,0 +1,6 @@
+.supply-legal-links{background:#090909;border-top:1px solid #292929;padding:24px max(24px,calc((100vw - 1440px)/2));display:flex;flex-wrap:wrap;justify-content:center;gap:12px 24px;font-family:'Geist Variable',sans-serif;font-size:12px;line-height:1.7;color:#a4a4ad}
+.supply-legal-links a,.auth-privacy-note a,.auth-consent a,.supply-cookie-notice a{color:#a8adff;text-decoration:underline;text-underline-offset:3px}
+.supply-legal-links a:hover,.auth-consent a:hover{color:#d5d7ff}
+.auth-privacy-note{font-size:12px;line-height:1.7;margin-top:14px;color:#aaa}
+.landing .footer-bottom{flex-wrap:wrap}.landing .footer-bottom a{margin-left:0}
+@media(max-width:600px){.supply-legal-links{justify-content:flex-start;padding:24px 20px}}

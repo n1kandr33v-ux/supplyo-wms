@@ -242,14 +242,11 @@ export function Auth({
                   onChange={(e) => setConsent(e.target.checked)}
                 />
                 <span>
-                  Я ознакомлен с условиями использования и политикой обработки
-                  персональных данных.
-                  <small>
-                    Документы будут доступны перед запуском регистрации.
-                  </small>
+                  Принимаю <a href="/legal/terms.html" target="_blank" rel="noopener noreferrer">Пользовательское соглашение</a> и <a href="/legal/offer.html" target="_blank" rel="noopener noreferrer">Оферту</a>, включая <a href="/legal/data-processing.html" target="_blank" rel="noopener noreferrer">поручение на обработку данных</a>. Подтверждаю полномочия действовать от имени ИП или организации.
                 </span>
               </label>
             )}
+            <p className="auth-privacy-note">Как обрабатываются данные: <a href="/legal/privacy.html" target="_blank" rel="noopener noreferrer">Политика обработки персональных данных</a>.</p>
             {error && (
               <p className="auth-message" role="alert">
                 {error}

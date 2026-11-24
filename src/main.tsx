@@ -6,6 +6,8 @@ import "./styles/notifications.css";
 import "./styles/skeleton.css";
 import "./styles/motion.css";
 import App from "./App.tsx";
+import { LegalLinks } from "./legal-links";
+import { CookieNotice } from "./cookie-notice";
 import { Landing } from "./landing";
 import { Auth } from "./auth";
 import { LiveRoot } from "./live";
@@ -39,5 +41,7 @@ function Root() {
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     {mobileMode ? <Suspense fallback={<p style={{padding:24,color:'#ddd'}}>Загружаем supply…</p>}><MobileApp/></Suspense> : import.meta.env.VITE_LIVE_MODE === "true" ? <LiveRoot /> : <Root />}
+    <LegalLinks />
+    <CookieNotice />
   </StrictMode>,
 );

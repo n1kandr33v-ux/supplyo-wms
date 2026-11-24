@@ -522,6 +522,7 @@ export function LiveRoot() {
                   подключить настоящий API-ключ WB.
                 </DialogDescription>
               </DialogHeader>
+              <p className="auth-privacy-note">Условия тестового доступа: <a href="/legal/offer.html" target="_blank" rel="noopener noreferrer">Оферта</a> и <a href="/legal/data-processing.html" target="_blank" rel="noopener noreferrer">поручение на обработку данных</a>. <a href="/legal/payments.html" target="_blank" rel="noopener noreferrer">Оплата и возвраты</a>.</p>
               <DialogFooter>
                 <Button
                   variant="secondary"
