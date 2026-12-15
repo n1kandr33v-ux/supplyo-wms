@@ -1,11 +1,14 @@
 import './legal-links.css';
+import content from './footer-content.html?raw';
+
 export function LegalLinks() {
- return <footer className="supply-legal-links" aria-label="Документы supply">
-  <a href="/legal/index.html" target="_blank" rel="noopener noreferrer">Все документы</a>
-  <a href="/legal/terms.html" target="_blank" rel="noopener noreferrer">Пользовательское соглашение</a>
-  <a href="/legal/offer.html" target="_blank" rel="noopener noreferrer">Оферта</a>
-  <a href="/legal/privacy.html" target="_blank" rel="noopener noreferrer">Политика обработки данных</a>
-  <a href="/legal/cookies.html" target="_blank" rel="noopener noreferrer">Cookie</a>
-  <a href="/legal/details.html" target="_blank" rel="noopener noreferrer">Реквизиты</a>
- </footer>;
+ return <footer className="supply-footer" aria-label="Подвал сайта supply"
+  onClick={event=>{
+   if ((event.target as Element).closest('[data-scroll-top]')) {
+    event.preventDefault();
+    window.scrollTo({top:0,behavior:'smooth'});
+   }
+  }}
+  dangerouslySetInnerHTML={{__html:content.replace('{{year}}',String(new Date().getFullYear()))}}
+ />;
 }

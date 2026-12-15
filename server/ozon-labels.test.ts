@@ -6,6 +6,48 @@ import {createApp} from './app.ts';
 import {createOzonClient,downloadOzonLabel,OzonError} from './ozon.ts';
 import {renderOzonPdf} from './ozon-pdf.ts';
 const fixture=new URL('./fixtures/ozon-label.pdf',import.meta.url);
+
+test('a slow Ozon store does not block another store or create duplicate label tasks',async()=>{
+ let release!:()=>void,entered!:()=>void;
+ const slow=new Promise<void>(resolve=>{release=resolve}),started=new Promise<void>(resolve=>{entered=resolve});
+ const calls:string[]=[];
+ const created=new Date().toISOString(),posting={posting_number:'print-1',status:'awaiting_deliver',in_process_at:created,delivery_method:{warehouse_id:'47'},products:[{sku:'111',name:'Fixture',quantity:1}]};
+ const ozon=createOzonClient(async(c,path,body:any)=>{
+  if(path==='/v1/seller/info')return {company:{name:'Fixture'}};
+  if(path==='/v2/warehouse/list')return {warehouses:[{warehouse_id:'47',name:'Fixture',is_rfbs:false}],has_next:false};
+  if(path==='/v4/posting/fbs/list')return {postings:[posting],has_next:false};
+  if(path==='/v4/product/info/attributes')return {result:[{sku:'111',attributes:[{id:23536,values:[{value:'false'}]}]}],total:1};
+  if(path==='/v3/posting/fbs/get')return {result:{...posting,posting_number:body.posting_number}};
+  if(path==='/v3/posting/fbs/package-label/create'){calls.push(c.clientId+':'+body.posting_numbers[0]);if(c.clientId==='123'&&body.posting_numbers[0]==='print-1'){entered();await slow;}return {tasks:[{task_id:c.clientId,task_type:'small_label'}]};}
+  throw Error('Unexpected '+path);
+ });
+ const {app,db,tick,ozonLabelTick}=await createApp({key:randomBytes(32),worker:false,testPurchases:true,ozon});
+ const base={origin:'http://127.0.0.1:8095','x-supplyo-client':'web'};
+ try{
+  const r=await app.inject({method:'POST',url:'/api/auth/register',headers:base,payload:{email:'print-queue@example.test',name:'Тестовый сотрудник',password:'Password-12345',phone:'+79991234567',consent:true}});
+  const headers={...base,cookie:r.headers['set-cookie']!.toString().split(';')[0]};
+  const post=(url:string,payload:any)=>app.inject({method:'POST',url,headers,payload});
+  await post('/api/subscription/test-purchase',{plan:'start'});
+  const stores:string[]=[];
+  for(const clientId of ['123','124']){stores.push((await post('/api/stores',{marketplace:'ozon',clientId,token:'synthetic-key-1234567890'})).json().id);await tick();}
+  // No print request yet. Both stores must prefetch on sync.
+  assert.equal((await db.query('SELECT id FROM ozon_print_jobs')).rows.length,0);
+  await db.query("INSERT INTO ozon_postings(store_id,posting_number,order_number,status,products,warehouse_id,created_at,updated_at) SELECT store_id,'print-2',order_number,status,products,warehouse_id,created_at,updated_at FROM ozon_postings WHERE store_id=$1 AND posting_number='print-1'",[stores[0]]);
+  assert.equal((await post('/api/stores/'+stores[0]+'/ozon/labels/prepare',{posting:'print-2',requestId:randomUUID(),deviceId:randomUUID(),printer:'Fixture'})).statusCode,200);
+  const work=ozonLabelTick();
+  await started;
+  assert.equal((await db.query('SELECT id FROM ozon_print_jobs')).rows.length,1,'only print-2 requested printing');
+  // A second scheduling pass while the first store is in flight must not
+  // issue a second create request for that same store.
+  await ozonLabelTick();
+  const fast=(await db.query<any>("SELECT state FROM ozon_label_files WHERE store_id=$1 AND posting_number='print-1'",[stores[1]])).rows[0];
+  assert.equal(fast.state,'polling','fast store progresses while slow store is still waiting');
+  assert.equal(calls.filter(id=>id==='123:print-1').length,1);
+  assert.equal(calls.filter(id=>id==='124:print-1').length,1);
+  const sameStore=(await db.query<any>("SELECT state FROM ozon_label_files WHERE store_id=$1 AND posting_number='print-2'",[stores[0]])).rows[0];assert.equal(sameStore.state,'polling','a slow label does not block the next label in the same store');assert.equal(calls.filter(id=>id==='123:print-2').length,1);
+  release();await work;
+ }finally{release();await app.close();}
+});
 test('Ozon labels retain PDF dimensions and reject invalid source/file data',async()=>{
  const pages=await renderOzonPdf(await readFile(fixture));assert.equal(pages.length,1);assert.equal(pages[0].width_mm,58);assert.equal(pages[0].height_mm,40);assert.equal(Buffer.from(pages[0].file,'base64').subarray(0,8).toString('hex'),'89504e470d0a1a0a');
  await assert.rejects(renderOzonPdf(Buffer.from('not a PDF')));

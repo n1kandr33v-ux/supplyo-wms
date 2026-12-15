@@ -22,7 +22,20 @@ test("inventory uses WB catalog + chrtId batches, preserves placement, enforces 
     await db.query("INSERT INTO stores(id,user_id,credential,fingerprint,name,status) VALUES('inventory',$1,$2,'inventory','Клиент WB','ready')",[client.id,seal("synthetic-token",key)]);
     await db.query(`INSERT INTO client_access(id,store_id,owner_id,warehouse_id,warehouse_name,code_hash,expires,created,fulfillment_id,accepted) VALUES('grant','inventory',$1,'47','Казань','hash',$2,$3,$4,$3)`,[client.id,Date.now()+86400000,Date.now(),owner.id]);
     const url="/api/stores/grant/stocks?warehouse=47&availability=all";
-    assert.equal((await get(client.headers,"/api/stores/inventory/stocks?warehouse=47")).statusCode,403);
+    await db.query("INSERT INTO fulfillment_supplies(store_id,id,name,warehouse_id,created) VALUES('inventory','local','Наша поставка','47','2026-11-25T10:00:00Z'),('inventory','foreign','Другой склад','49','2026-11-25T10:00:00Z')");
+    const clientShipments=await get(client.headers,'/api/stores/inventory/client-shipments');assert.equal(clientShipments.statusCode,200,clientShipments.body);assert.deepEqual(clientShipments.json().rows.map((r:any)=>r.id),['local']);assert.equal((await get(other.headers,'/api/stores/inventory/client-shipments')).statusCode,404);
+    const connected=(await get(client.headers,'/api/stores/inventory/warehouses?purpose=stocks')).json().warehouses;assert.deepEqual(connected.map((w:any)=>w.id),['47']);
+    assert.equal((await get(client.headers,'/api/stores/inventory/stocks?warehouse=49')).statusCode,403);
+    assert.equal((await get(client.headers,'/api/internal-stock?store=inventory&warehouse=49')).statusCode,403);
+    await db.query("UPDATE client_access SET revoked=$1 WHERE id='grant'",[Date.now()]);
+    assert.deepEqual((await get(client.headers,'/api/stores/inventory/warehouses?purpose=stocks')).json().warehouses,[]);
+    await db.query("UPDATE client_access SET revoked=NULL WHERE id='grant'");
+    const wh=(await get(client.headers,'/api/stores/inventory/warehouses')).json().warehouses;assert.deepEqual(wh.find((w:any)=>w.id==='47').fulfillments,['stock-owner@example.test']);assert.deepEqual(wh.find((w:any)=>w.id==='49').fulfillments,[]);
+    const free=await get(client.headers,"/api/stores/inventory/stocks?warehouse=47");assert.equal(free.statusCode,200,free.body);assert.equal(free.json().canEdit,false);
+    assert.equal((await post(client.headers,"/api/stores/inventory/stocks/1?warehouse=47",{version:1,amount:10})).statusCode,403);
+    assert.equal((await post(client.headers,"/api/stores/inventory/stocks/publish-preview?warehouse=47")).statusCode,403);
+    const internalFree=await get(client.headers,"/api/internal-stock?store=inventory&warehouse=47");assert.equal(internalFree.statusCode,200,internalFree.body);assert.equal(internalFree.json().canEdit,false);
+    assert.equal((await post(client.headers,"/api/internal-stock?store=inventory&warehouse=47",{title:'test',quantity:1})).statusCode,403);
     assert.equal((await get(other.headers,url)).statusCode,404);
     assert.equal((await get(owner.headers,url.replace("47","49"))).statusCode,403);
     const initial=await get(owner.headers,url);assert.equal(initial.statusCode,200,initial.body);assert.equal(initial.json().sync.status,"queued");assert.equal(contentCalls.length,0,"HTTP view reads only the database");
@@ -68,6 +81,14 @@ test("inventory uses WB catalog + chrtId batches, preserves placement, enforces 
     await db.query("UPDATE inventory_sync SET run_at=0");failure=true;
     await post(owner.headers,"/api/stores/grant/stocks/sync?warehouse=47");await stockTick();
     const preserved=(await get(owner.headers,url)).json();assert.equal(preserved.sync.status,"queued");assert.ok(preserved.sync.error.includes("Лимит"));assert.equal(preserved.summary.quantity,20,"429 never clears previous successful snapshot");
+    for(let i=0;i<2;i++){
+      await db.query("UPDATE inventory_sync SET run_at=0 WHERE store_id='inventory'");
+      await stockTick();
+    }
+    await db.query("UPDATE inventory_sync SET run_at=0 WHERE store_id='inventory'");
+    assert.equal((await get(owner.headers,url)).json().sync.status,"error","polling never restarts an exhausted rate-limited job");
+    assert.equal((await post(owner.headers,"/api/stores/grant/stocks/sync?warehouse=47")).statusCode,202);
+    assert.equal((await get(owner.headers,url)).json().sync.status,"queued","manual refresh can start a new retry window");
     await db.query("UPDATE client_access SET revoked=$1 WHERE id='grant'",[Date.now()]);
     assert.equal((await get(owner.headers,url)).statusCode,404);assert.equal((await get(staff.headers,`/api/stores/${sid}/stocks?warehouse=47`)).statusCode,404);
   }finally{await app.close()}

@@ -89,7 +89,7 @@ test("external supplies join the shared sync queue, preserve assembly and isolat
  const get=(h:any,url:string)=>app.inject({url,headers:h});
  try{
   const owner=await user('supply-owner@example.test'),staff=await user('supply-staff@example.test'),stranger=await user('supply-other@example.test');
-  await post(owner,'/api/subscription/test-purchase',{plan:'solo'});await post(staff,'/api/subscription/test-purchase',{plan:'solo'});
+  await post(owner,'/api/subscription/test-purchase',{plan:'start'});await post(staff,'/api/subscription/test-purchase',{plan:'solo'});
   const connected=await post(owner,'/api/stores',{token:'synthetic-test-supply-token'});assert.equal(connected.statusCode,202,connected.body);const id=connected.json().id;
   await tick();assert.equal((await db.query<any>('SELECT status FROM stores WHERE id=$1',[id])).rows[0].status,'ready');
   const view=(await get(owner,`/api/stores/${id}/fulfillment`)).json();assert.equal(view.supplies.length,2);assert.equal(view.items.length,3);assert.equal(view.supplies.find((s:any)=>s.id==='wb-kazan').warehouse_id,'47');
@@ -133,4 +133,21 @@ test("external supplies join the shared sync queue, preserve assembly and isolat
   const before429=listReads;await post(owner,`/api/stores/${id}/sync`);await tick();assert.equal(listReads,before429,'manual refresh respects WB 429');
   assert.ok(calls.every(p=>!p.endsWith('/deliver')&&!p.endsWith('/supplies')),'import never creates or delivers WB supplies');
  }finally{await app.close();}
+});
+
+test("WB reserve scan skips explicitly empty supplies and still reads ambiguous or locally populated ones",async()=>{
+ const paths:string[]=[];
+ const empty=(id:string)=>({...header(id),cargoType:0,crossBorderType:null});
+ const snapshot=await readSupplySnapshot("fixture",[order(1)],async(_token,path)=>{
+  paths.push(path);
+  if(path.startsWith('/api/v3/supplies?'))return {next:0,supplies:[empty('empty'),empty('known'),header('unknown'),{...header('active'),cargoType:1,crossBorderType:0}]};
+  if(path.endsWith('/known/order-ids'))return {orderIds:[1]};
+  if(path.endsWith('/order-ids'))return {orderIds:[]};
+  if(path.endsWith('/status'))return {orders:[{id:1,supplierStatus:'confirm',wbStatus:'waiting'}]};
+  throw Error('Unexpected '+path);
+ },Date.now(),{skipEmptySupplies:true,knownSupplyIds:new Set(['known']),includeMetadata:false});
+ assert.ok(!paths.some(path=>path.endsWith('/empty/order-ids')));
+ for(const id of ['known','unknown','active'])assert.ok(paths.some(path=>path.endsWith('/'+id+'/order-ids')));
+ assert.deepEqual(snapshot.members.get('empty'),[]);
+ assert.ok(snapshot.orders.has('1'));
 });

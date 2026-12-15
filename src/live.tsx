@@ -1,16 +1,25 @@
+import {Tags, History as KizHistoryIcon} from 'lucide-react';
+import {StoreWarehouseAccess} from './warehouse-assignments';
+const AppDownload=lazy(()=>import('./app-download').then(m=>({default:m.AppDownload})));
+import {ConnectionPermissions} from './connection-permissions';
+import {TelegramTrial} from './telegram-trial';
+import {ClientShipments} from './client-shipments';
+import {Billing} from './billing';
 const PlatformAdmin=lazy(()=>import('./platform-admin').then(m=>({default:m.PlatformAdmin})));
 import {ChangePassword} from './change-password';
 const OzonClientMarks=lazy(()=>import('./ozon-client-marks').then(m=>({default:m.OzonClientMarks})));
 const OzonAssembly=lazy(()=>import('./ozon-assembly').then(m=>({default:m.OzonAssembly})));
 const OzonOrders=lazy(()=>import("./ozon-orders").then(m=>({default:m.OzonOrders})));
 import { lazy, Suspense } from "react";
+const KizTool=lazy(()=>import('./kiz-tool').then(module=>({default:module.KizTool})));
+const KizPhone=lazy(()=>import('./kiz-tool').then(module=>({default:module.KizPhone})));
 const LiveWorkspace=lazy(()=>import("./live-workspace").then(module=>({default:module.LiveWorkspace})));
 const AccessSettings=lazy(()=>import("./live-access").then(module=>({default:module.AccessSettings})));
 const PrintAgentSettings=lazy(()=>import("./components/print-agent-settings").then(module=>({default:module.PrintAgentSettings})));
 const LiveStocks=lazy(()=>import("./live-stocks").then(module=>({default:module.LiveStocks})));
 const LiveDashboard=lazy(()=>import("./live-dashboard").then(module=>({default:module.LiveDashboard})));
 import { Toaster, toast } from "sonner";
-import { Warehouse, Pencil, KeyRound, UserRoundPlus, Printer, Trash2 } from "lucide-react";
+import { Smartphone, Warehouse, Pencil, KeyRound, UserRoundPlus, Printer, Trash2, MoreHorizontal } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Boxes,
@@ -25,10 +34,11 @@ import {
   Truck,
   UserRound,
   CreditCard,
+  Calculator,
 } from "lucide-react";
 import { DropdownMenu, Tooltip } from "radix-ui";
 import { Landing } from "./landing";
-import { Fulfillment } from "./live-fulfillment";
+import { Fulfillment, DefaultPickup } from "./live-fulfillment";
 import { readSession, writeSession } from "./lib/session-state";
 import { Auth } from "./auth";
 import { Button } from "./components/ui/button";
@@ -82,7 +92,7 @@ type Order = {
   created_at: string;
   warehouse_id: string;
 };
-const views = ["admin", "dashboard", "orders", "stores", "subscription", "profile", "assembly", "supplies", "warehouses", "access", "clients", "printing", "stocks", "ozon-marks"] as const;
+const views = ["admin", "dashboard", "orders", "stores", "subscription", "profile", "assembly", "supplies", "warehouses", "accounting", "access", "clients", "printing", "stocks", "ozon-marks", "mobile-app", "kiz-tool"] as const;
 type View = typeof views[number];
 export function LiveRoot() {
   useEffect(()=>{const root=document.documentElement,wasDark=root.classList.contains("dark");root.classList.add("dark");return()=>{if(!wasDark)root.classList.remove("dark")}},[]);
@@ -92,6 +102,10 @@ export function LiveRoot() {
       name: string;
       email: string;
       testPurchasesEnabled: boolean;
+      paymentsEnabled?:boolean;
+      sponsoredAccess?:boolean;
+      accounting_enabled?:boolean;
+      kizToolEnabled?:boolean;
       employeeAccess?: {id:string;name:string;ownerName:string;permissions:string[]}[];
       subscription: { active: boolean; expires: number; limit: number; isTest?: boolean };
     } | null>(null),
@@ -104,6 +118,10 @@ export function LiveRoot() {
     [collapsed, setCollapsed] = useState(
       () => window.matchMedia("(max-width: 960px)").matches,
     );
+  const [quotaSlot,setQuotaSlot]=useState<HTMLDivElement|null>(null);
+  const [kizPage,setKizPage]=useState<'editor'|'layout'|'history'|'phone'|'printer'>('editor');
+  useEffect(()=>{if(view!=='kiz-tool')setKizPage('editor');},[view]);
+  const priorWmsView=useRef<View>("orders");
   const [marketFilter,setMarketFilter]=useState<'wb'|'ozon'>('wb');
   const marketChoice=useRef<'wb'|'ozon'|null>(null),lastMarketStore=useRef<Partial<Record<'wb'|'ozon',string>>>({});
   const [purchasePlan, setPurchasePlan] = useState<string | null>(null),
@@ -118,11 +136,11 @@ export function LiveRoot() {
   const viewContent = useRef<HTMLElement>(null);
   useEffect(() => {
     if (!viewContent.current || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const animation = viewContent.current.animate([{opacity:0.4},{opacity:1}], {
+    const animation = viewContent.current.animate([{opacity:0.72},{opacity:1}], {
       duration:220, easing:"cubic-bezier(.2,.8,.2,1)",
     });
     return () => animation.cancel();
-  }, [view, selected, team, loading, user?.email]);
+  }, [view, kizPage, selected, team, loading, user?.email]);
   const [refreshing, setRefreshing] = useState(false);
   const refreshNotification = useRef<{ id: string | number; storeId: string; lastSynced?: string | null } | null>(null);
   const [connectMarket,setConnectMarket]=useState<"wb"|"ozon">("wb"),[clientId,setClientId]=useState("");
@@ -152,7 +170,7 @@ export function LiveRoot() {
     const data = await liveApi("/me");
     const available = await loadStores();
     const saved = readSession<{view?: View; selected?: string; team?: string;market?:"wb"|"ozon"}>("supplyo-navigation-" + data.email);
-    if (saved && views.includes(saved.view as View)) {
+    if (saved && views.includes(saved.view as View) && (saved.view!=="kiz-tool" || data.kizToolEnabled)) {
       setView(saved.view!);
       if(saved.market){marketChoice.current=saved.market;setMarketFilter(saved.market);if(!available.some(s=>s.id===saved.selected))setSelected(available.find(s=>(s.marketplace||'wb')===saved.market)?.id||'');}
       if (available.some(s => s.id === saved.selected)) setSelected(saved.selected!);
@@ -185,16 +203,25 @@ export function LiveRoot() {
     }, 3000);
     return () => clearInterval(timer);
   }, [user, loadStores]);
+  useEffect(()=>{
+    if(!user||loading||route!=="#app")return;
+    const plan=sessionStorage.getItem('supplyo-selected-plan');
+    if(plan&&['solo','start','business','pro'].includes(plan)){
+      sessionStorage.removeItem('supplyo-selected-plan');setView('subscription');setPurchasePlan(plan);
+    }
+  },[user?.email,loading,route]);
+  useEffect(()=>{if(user&&route.startsWith('#payment='))setView('subscription');},[user?.email,route]);
+  useEffect(()=>{if(user&&!loading&&route.startsWith('#kiz-payment=')){setView('kiz-tool');location.hash='#app';}},[user?.email,route,loading]);
   const hasSubscription = !!user?.subscription.active;
   const currentPlan=({1:{id:'solo',name:'Соло'},5:{id:'start',name:'Старт'},25:{id:'business',name:'Бизнес'},50:{id:'pro',name:'Профи'}} as Record<number,{id:string;name:string}>)[user?.subscription.limit||0];
   const planName=currentPlan?.name||'Индивидуальный';
   const subscriptionDate=user?.subscription.expires?new Date(user.subscription.expires).toLocaleDateString('ru-RU',{timeZone:'Europe/Moscow'}):'';
-  const usedCabinets=new Set(stores.map(s=>s.cabinet_id??s.id)).size;
+  const usedCabinets=new Set(stores.filter(s=>!s.employee).map(s=>s.cabinet_id??s.id)).size;
   const hasEmployeeAccess=!!user?.employeeAccess?.length;
-  const hasWmsAccess=hasSubscription||hasEmployeeAccess;
+  const hasWmsAccess=hasSubscription||hasEmployeeAccess||!!user?.sponsoredAccess;
   const canManageTeam=!!team&&!!user?.employeeAccess?.some(m=>m.id===team&&m.permissions.includes("manage"));
   useEffect(() => {
-    if (user && !hasWmsAccess && ["orders", "assembly", "supplies", "stocks", "clients", "warehouses"].includes(view)) {
+    if (user && !hasWmsAccess && ["orders", "assembly", "clients", "warehouses"].includes(view)) {
       setView("stores");
     }
   }, [user, hasWmsAccess, view]);
@@ -265,7 +292,13 @@ export function LiveRoot() {
   }, [selected, search, page, view, current?.last_synced, current?.marketplace, hasWmsAccess]);
   if (loading)
     return <main className="live-loading dark">Загружаем supply…</main>;
-  if (!user && !["#login", "#register", "#app", "#account"].includes(route))
+  if ((!route && document.getElementById("root")?.dataset.landingTitle) || ["#welcome", "#features", "#workflow", "#questions", "#pricing"].includes(route)) return <Landing authenticated={!!user} />;
+  const cameraToken=/^#kiz-camera=([a-f0-9]{32})$/.exec(route)?.[1];
+  if(cameraToken&&user){
+    return user.kizToolEnabled?<Suspense fallback={<p role="status">Загружаем сканер…</p>}><KizPhone key={cameraToken} token={cameraToken}/></Suspense>
+      :<main className="live-card"><h1>Сканер недоступен</h1><p>Войдите в аккаунт, с которого подключили телефон.</p><Button onClick={async()=>{await liveApi('/auth/logout',{});setUser(null);}}>Выйти из аккаунта</Button></main>;
+  }
+  if (!user && !cameraToken && !["#login", "#register", "#app", "#account"].includes(route))
     return <Landing />;
   if (!user)
     return (
@@ -274,6 +307,7 @@ export function LiveRoot() {
         register={register}
         live
         onAuthenticated={authenticate}
+        returnHash={cameraToken?route:undefined}
       />
     );
   async function connect(e: React.FormEvent) {
@@ -320,7 +354,15 @@ export function LiveRoot() {
         >
           <img src={`${import.meta.env.BASE_URL}brand-logo.png?v=20261110-2`} alt="supply" />
         </a>
-        <nav aria-label="Разделы ВМС">
+        {view==='kiz-tool'&&user.kizToolEnabled?<nav aria-label="Разделы Дубль КИЗ">
+          {([['editor','Сканирование',Tags],['layout','Редактор макета',Pencil],['history','История КИЗ',KizHistoryIcon],['phone','Сканер телефона',Smartphone],['printer','Настройки печати',Printer]] as const).map(([id,label,Icon])=>
+           <span key={id} className="live-nav-slot">
+            <button type="button" aria-label={label} title={label} aria-current={kizPage===id?'page':undefined} className={kizPage===id?'selected':''} onClick={()=>{
+             setKizPage(id);
+             window.scrollTo({top:0});viewContent.current?.scrollTo({top:0});
+            }}><Icon size={19}/><span className="live-nav-label">{label}</span></button>
+           </span>)}
+        </nav>:<nav aria-label="Разделы ВМС">
           {(
             [
               ["Новые заказы", Package, "orders"],
@@ -330,8 +372,8 @@ export function LiveRoot() {
             ] as const
           ).map(([label, Icon, key]) => {
             const permission=key==="assembly"?"assembly":"view";
-            const permitted=hasSubscription||stores.some(s=>s.employee&&s.permissions?.includes(permission));
-            const available = permitted||(key==='supplies'&&ownOzonStores.length>0);
+            const permitted=key==="stocks"?stores.some(s=>!s.permissions||s.permissions.includes("view")):stores.some(s=>(hasSubscription||s.employee)&&(!s.permissions||s.permissions.includes(permission)));
+            const available = permitted||(key==='supplies'&&stores.some(s=>!s.delegated&&!s.employee));
             return (
               <Tooltip.Provider key={key} delayDuration={180}>
                 <Tooltip.Root>
@@ -346,8 +388,8 @@ export function LiveRoot() {
                         className={view === key||(key==='supplies'&&view==='ozon-marks') ? "selected" : ""}
                         onClick={() => {
                           if (available) {
-                            if(key==='supplies'&&!permitted&&ownOzonStores.length){setSelected(ownOzonStores[0].id);setView('ozon-marks');return;}
-                            if((!hasSubscription&&!current?.employee)||(current?.permissions&&!current.permissions.includes(permission))){const allowed=stores.find(s=>s.permissions?.includes(permission));if(allowed)setSelected(allowed.id)}
+                            if(key==='supplies'&&!permitted){setView('supplies');return;}
+                            if((key!=='stocks'&&!hasSubscription&&!current?.employee)||(current?.permissions&&!current.permissions.includes(permission))){const allowed=stores.find(s=>s.permissions?.includes(permission));if(allowed)setSelected(allowed.id)}
                             setView(key);
                           }
                         }}
@@ -363,7 +405,7 @@ export function LiveRoot() {
                       side="right"
                       sideOffset={12}
                     >
-                      {!hasWmsAccess&&!(key==='supplies'&&ownOzonStores.length)
+                      {!available&&!hasWmsAccess&&!(key==='supplies'&&ownOzonStores.length)
                         ? "Нет доступа. Для работы в ВМС подключите подписку."
                         : !permitted&&!(key==='supplies'&&ownOzonStores.length) ? "Нет прав на этот раздел. Обратитесь к администратору склада." : available ? label : "Раздел ещё не подключён к серверу."}
                     </Tooltip.Content>
@@ -372,13 +414,15 @@ export function LiveRoot() {
               </Tooltip.Provider>
             );
           })}
-        </nav>
+        {user.accounting_enabled&&hasSubscription&&<span className="live-nav-slot"><button aria-label="Учёт" className={view==='accounting'?'selected':''} onClick={()=>{setTeam(undefined);setView('accounting');}}><Calculator size={19}/><span className="live-nav-label">Учёт</span></button></span>}
+        </nav>}
         <div className="live-bottom">
+          {view==='kiz-tool'&&user.kizToolEnabled&&<div ref={setQuotaSlot} className="kiz-quota-slot"/>}
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <button
                 className={
-                  ["stores", "subscription", "access", "clients", "printing"].includes(view) ? "selected" : ""
+                  ["stores", "subscription", "access", "clients", "printing", "mobile-app"].includes(view) ? "selected" : ""
                 }
                 aria-label="Настройки"
               >
@@ -400,9 +444,10 @@ export function LiveRoot() {
                   <Boxes size={16} />
                   Магазины
                 </DropdownMenu.Item>
-                <DropdownMenu.Item className="profile-menu-item" onSelect={()=>setView("access")}><KeyRound size={16}/>Доступ фулфилменту</DropdownMenu.Item>
-                {hasSubscription && <DropdownMenu.Item className="profile-menu-item" onSelect={()=>setView("clients")}><UserRoundPlus size={16}/>Клиенты</DropdownMenu.Item>}
+                <DropdownMenu.Item className="profile-menu-item" onSelect={()=>setView("access")}><UserRoundPlus size={16}/>Доступ фулфилменту</DropdownMenu.Item>
+                {<DropdownMenu.Item className="profile-menu-item" onSelect={()=>setView("clients")}><UserRoundPlus size={16}/>Клиенты</DropdownMenu.Item>}
                 <DropdownMenu.Item className="profile-menu-item" onSelect={()=>setView("printing")}><Printer size={16}/>Печать этикеток</DropdownMenu.Item>
+                <DropdownMenu.Item className="profile-menu-item" onSelect={()=>setView("mobile-app")}><Smartphone size={16}/>Мобильное приложение</DropdownMenu.Item>
                 <DropdownMenu.Item
                   className="profile-menu-item"
                   onSelect={() => setView("subscription")}
@@ -430,7 +475,7 @@ export function LiveRoot() {
                 align="end"
                 sideOffset={16}
               >
-                {hasSubscription && <>
+                {(hasSubscription||user?.sponsoredAccess) && <>
                   <DropdownMenu.Item className="profile-menu-item" onSelect={()=>{setTeam(undefined);setView("warehouses")}}><Warehouse size={16}/>Склады и сотрудники</DropdownMenu.Item>
                   <DropdownMenu.Separator className="profile-menu-separator"/>
                 </>}
@@ -443,6 +488,7 @@ export function LiveRoot() {
                   <UserRound size={16} />
                   Профиль
                 </DropdownMenu.Item>
+                <DropdownMenu.Item className="profile-menu-item" onSelect={()=>{location.hash='welcome';window.scrollTo(0,0);}}><Warehouse size={16}/>На сайт</DropdownMenu.Item>
                 <DropdownMenu.Item
                   className="profile-menu-item"
                   onSelect={async () => {
@@ -472,7 +518,10 @@ export function LiveRoot() {
       </button>
       <div className="live-main">
         <header>
-          Рабочее пространство <span>WMS</span>
+          Рабочее пространство {user.kizToolEnabled?<nav className="kiz-workspace-tabs" aria-label="Инструменты рабочего пространства">
+            <Button size="sm" variant={view==='kiz-tool'?'ghost':'secondary'} aria-pressed={view!=='kiz-tool'} onClick={()=>{if(view==='kiz-tool')setView(priorWmsView.current);}}>WMS</Button>
+            <Button size="sm" variant={view==='kiz-tool'?'secondary':'ghost'} aria-pressed={view==='kiz-tool'} onClick={()=>{if(view!=="kiz-tool")priorWmsView.current=view;setView("kiz-tool");}}>Дубль КИЗ</Button>
+          </nav>:<span>WMS</span>}
         </header>
         <main ref={viewContent}>
           <Toaster theme="dark" position="bottom-right" closeButton visibleToasts={3}
@@ -500,7 +549,7 @@ export function LiveRoot() {
             </DialogContent>
           </Dialog>
           <Dialog
-            open={purchasePlan !== null}
+            open={purchasePlan !== null&&!user.paymentsEnabled}
             onOpenChange={(open) => {
               if (!open && !purchasing) setPurchasePlan(null);
             }}
@@ -569,7 +618,7 @@ export function LiveRoot() {
               </button>
             </div>
           )}
-          {(hasWmsAccess||view==='ozon-marks') && stores.length > 0 &&
+          {(hasWmsAccess||view==='stocks'||view==='supplies'||view==='ozon-marks') && stores.length > 0 &&
             ["orders", "assembly", "supplies", "stocks", "ozon-marks"].includes(view) && (
               <div className="live-picker">
                 {view!=='ozon-marks'&&<div className="market-toggle" role="group" aria-label="Маркетплейс">{(['wb','ozon'] as const).map(m=><button type="button" key={m} aria-pressed={activeMarket===m} onClick={()=>switchMarket(m)}>{m==='wb'?'WB':'Ozon'}</button>)}</div>}
@@ -581,13 +630,13 @@ export function LiveRoot() {
                   onChange={(e) => setSelected(e.target.value)}
                 >
                   {!marketStores.length&&<option value="">Нет подключённых магазинов</option>}
-                  {marketStores.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}{s.delegated?" · "+s.warehouse_name:""}
-                    </option>
-                  ))}
-                </select>{current?.marketplace==='ozon'&&!current.employee&&<Button variant="ghost" size="icon" aria-label="Изменить название клиента" title="Изменить название клиента" onClick={()=>editLabel(current)}><Pencil size={16}/></Button>}</div>
-                {view !== "stocks"&&view!=="ozon-marks" && <><span className="live-last">
+                  {marketStores.some(s=>s.employee)?<>
+                   {!!marketStores.filter(s=>!s.employee).length&&<optgroup label="Мои магазины и клиенты">{marketStores.filter(s=>!s.employee).map(s=><option key={s.id} value={s.id}>{s.name}{s.delegated?' · '+s.warehouse_name:''}</option>)}</optgroup>}
+                   <optgroup label="Работа в фулфилменте">{marketStores.filter(s=>s.employee).map(s=><option key={s.id} value={s.id}>{s.name} · {s.team_name||s.warehouse_name}</option>)}</optgroup>
+                  </>:marketStores.map(s=><option key={s.id} value={s.id}>{s.name}{s.delegated?' · '+s.warehouse_name:''}</option>)}
+                </select>{current?.marketplace==='ozon'&&current.delegated&&!current.employee&&<Button variant="ghost" size="icon" aria-label="Изменить название клиента" title="Изменить название клиента" onClick={()=>editLabel(current)}><Pencil size={16}/></Button>}</div>
+                {current&&hasEmployeeAccess&&<small className="live-role-context">{current.employee?`Работа в фулфилменте · ${current.team_name||current.warehouse_name}`:'Моё пространство'}</small>}
+                {view !== "stocks"&&view!=="ozon-marks" && <div className="live-sync-controls"><span className="live-last">
                   {!selected?"":current?.status === "error"
                       ? current.error || "Не удалось обновить данные"
                     : current?.last_synced
@@ -601,16 +650,16 @@ export function LiveRoot() {
                 >
                   <RefreshCw size={16} />
                   Обновить
-                </Button></>}
+                </Button></div>}
               </div>
             )}
-          {(view==='ozon-marks'||view==='supplies')&&current?.marketplace==='ozon'&&!current.delegated&&!current.employee&&<nav className="ozon-marks-tabs" aria-label="Разделы поставок Ozon">{hasWmsAccess&&<Button variant={view==='supplies'?'default':'ghost'} onClick={()=>setView('supplies')}>Отгрузки</Button>}<Button variant={view==='ozon-marks'?'default':'ghost'} onClick={()=>setView('ozon-marks')}>КИЗ</Button></nav>}
-          {view==='ozon-marks'?(current?.marketplace==='ozon'&&!current.delegated&&!current.employee?<Suspense fallback={<p role="status">Загружаем КИЗ…</p>}><OzonClientMarks key={selected} storeId={selected}/></Suspense>:<section className="live-card"><h1>Коды маркировки Ozon</h1><p>Выберите свой магазин Ozon.</p>{ownOzonStores.map(s=><Button key={s.id} onClick={()=>setSelected(s.id)}>{s.name}</Button>)}</section>):hasWmsAccess&&!selected&&['orders','assembly','supplies','stocks'].includes(view)?<section className="live-card live-market-empty"><h1>{activeMarket==='ozon'?'Ozon':'Wildberries'}</h1><p>Нет подключённых магазинов {activeMarket==='ozon'?'Ozon':'Wildberries'}.</p><Button onClick={()=>{setConnectMarket(activeMarket);setView('stores');}}>Подключить магазин</Button></section>:view === "dashboard" ? (
-            <Suspense fallback={<p role="status">Загружаем обзор…</p>}><LiveDashboard /></Suspense>
+          {(view==='ozon-marks'||view==='supplies')&&current?.marketplace==='ozon'&&!current.delegated&&!current.employee&&<nav className="ozon-marks-tabs" aria-label="Разделы поставок Ozon"><Button variant={view==='supplies'?'default':'ghost'} onClick={()=>setView('supplies')}>Поставки</Button><Button variant={view==='ozon-marks'?'default':'ghost'} onClick={()=>setView('ozon-marks')}>Коды маркировки</Button></nav>}
+          {view==='supplies'&&!hasWmsAccess?(selected?<ClientShipments key={selected} storeId={selected}/>:<section className="live-card"><h1>Поставки</h1><p>Выберите кабинет WB или Ozon.</p></section>):view==='ozon-marks'?(current?.marketplace==='ozon'&&!current.delegated&&!current.employee?<Suspense fallback={<p role="status">Загружаем КИЗ…</p>}><OzonClientMarks key={selected} storeId={selected}/></Suspense>:<section className="live-card"><h1>Коды маркировки Ozon</h1><p>Выберите свой магазин Ozon.</p>{ownOzonStores.map(s=><Button key={s.id} onClick={()=>setSelected(s.id)}>{s.name}</Button>)}</section>):hasWmsAccess&&!selected&&['orders','assembly','supplies','stocks'].includes(view)?<section className="live-card live-market-empty"><h1>{activeMarket==='ozon'?'Ozon':'Wildberries'}</h1><p>Нет доступных магазинов {activeMarket==='ozon'?'Ozon':'Wildberries'}.{hasEmployeeAccess?' Если кабинет подключён у фулфилмента, его владелец должен назначить его вашему складу.':''}</p><Button onClick={()=>{setConnectMarket(activeMarket);setView('stores');}}>Подключить магазин</Button></section>:view === "dashboard" ? (
+            <Suspense fallback={<p role="status">Загружаем обзор…</p>}><LiveDashboard intro={!hasEmployeeAccess&&!user.admin?.permissions.length?<TelegramTrial active={hasSubscription}/>:undefined} /></Suspense>
           ) : current?.marketplace==='ozon'&&hasWmsAccess&&selected&&['orders','assembly','supplies'].includes(view) ? (
             view==='assembly'?<Suspense fallback={<p role="status">Загружаем сборку…</p>}><OzonAssembly key={selected} storeId={selected} version={current.last_synced||''} permissions={current.permissions}/></Suspense>:view==='orders'?<Suspense fallback={<p role="status">Загружаем Ozon…</p>}><OzonOrders key={selected} permissions={current.permissions} storeId={selected} account={user.email} version={current.last_synced||''}/></Suspense>:<Suspense fallback={<p role="status">Загружаем отгрузки…</p>}><OzonOrders key={selected+'deliveries'} deliveries permissions={current.permissions} storeId={selected} account={user.email} version={current.last_synced||''}/></Suspense>
-          ) : view === "stocks" && hasWmsAccess ? (
-            <Suspense fallback={<p role="status">Загружаем остатки…</p>}><LiveStocks key={selected} storeId={selected||undefined} marketplace={current?.marketplace}/></Suspense>
+          ) : view === "stocks" ? (
+            <Suspense fallback={<p role="status">Загружаем остатки…</p>}><LiveStocks readOnly={!hasSubscription&&!current?.employee} key={selected} storeId={selected||undefined} marketplace={current?.marketplace}/></Suspense>
           ) : (view === "assembly" || view === "supplies" || view === "orders") &&
           hasWmsAccess &&
           selected ? (
@@ -623,10 +672,16 @@ export function LiveRoot() {
               mode={view}
               onMode={setView}
             />
+          ) : view === "kiz-tool" && user.kizToolEnabled ? (
+            <Suspense fallback={<p role="status">Загружаем редактор…</p>}><KizTool quotaSlot={quotaSlot} key={user.email} email={user.email} page={kizPage} openEditor={()=>{setKizPage('editor');window.scrollTo({top:0});viewContent.current?.scrollTo({top:0});}} printerSettings={kizPage==='printer'&&<div className="live-print-settings kiz-printer-settings"><Suspense fallback={<p role="status">Загружаем настройки печати…</p>}><PrintAgentSettings/></Suspense></div>}/></Suspense>
+          ) : view === "mobile-app" ? (
+            <Suspense fallback={<p role="status">Загружаем приложение…</p>}><AppDownload/></Suspense>
           ) : view === "printing" ? (
             <div className="live-print-settings"><Suspense fallback={<p role="status">Загружаем настройки печати…</p>}><PrintAgentSettings /></Suspense></div>
-          ) : (view === "access" || (view === "clients" && hasSubscription)) ? (
+          ) : (view === "access" || view === "clients") ? (
             <Suspense fallback={<p role="status">Загружаем раздел…</p>}><AccessSettings key={view} mode={view as "access"|"clients"} stores={stores} onStoresChanged={async()=>{await loadStores()}} onOpen={id=>{setSelected(id);setView("orders")}} /></Suspense>
+          ) : view === "accounting" && user.accounting_enabled && hasSubscription ? (
+            <Suspense fallback={<p role="status">Загружаем учёт…</p>}><LiveWorkspace key={user.email+':accounting'} section="accounting" clientNames={stores.filter(s=>s.delegated&&!s.employee&&s.status!=='removed'&&s.status!=='revoked').map(s=>s.name)} /></Suspense>
           ) : view === "warehouses" && (hasSubscription || canManageTeam) ? (
             <Suspense fallback={<p role="status">Загружаем раздел…</p>}><LiveWorkspace key={user.email+":"+view+":"+team} section={view} team={view==="warehouses"?team:undefined} /></Suspense>
           ) : view === "admin" ? (
@@ -645,7 +700,7 @@ export function LiveRoot() {
               {user.employeeAccess?.map(m=><div className="live-detail" key={m.id}><span>Доступ к складу</span><strong>{m.name} · по подписке организации</strong></div>)}
               <ChangePassword/>
               <h2>Моя подписка</h2>
-              {user.subscription.limit>0&&<div className="live-detail"><span>Тариф</span><strong>{planName}{user.subscription.isTest?' · тестовая подписка':''}</strong></div>}
+              {user.subscription.limit>0&&<div className="live-detail"><span>Тариф</span><strong>{planName}{user.subscription.isTest?' · пробный период':''}</strong></div>}
               <div className="live-detail"><span>Статус</span><strong>{hasSubscription?'Активна':user.subscription.expires?'Истекла':'Не подключена'}</strong></div>
               {!!subscriptionDate&&<div className="live-detail"><span>{hasSubscription?'Действует до':'Действовала до'}</span><strong>{subscriptionDate}</strong></div>}
               {user.subscription.limit>0&&<div className="live-detail"><span>Кабинеты</span><strong>{usedCabinets} из {user.subscription.limit}</strong></div>}
@@ -662,10 +717,11 @@ export function LiveRoot() {
                 </h2>
                 <p>
                   {hasSubscription
-                    ? `${user.subscription.isTest?'Тестовая подписка активна. ':'Подписка активна. '}Кабинеты: ${usedCabinets} из ${user.subscription.limit}. Действует до ${subscriptionDate}.`
+                    ? `${user.subscription.isTest?'Пробный период активен. ':'Подписка активна. '}Кабинеты: ${usedCabinets} из ${user.subscription.limit}. Действует до ${subscriptionDate}.`
                     : "Магазин можно подключить без подписки. Работа с заказами доступна после её активации."}
                 </p>
               </section>
+              {!hasEmployeeAccess&&!user.admin?.permissions.length&&<TelegramTrial active={hasSubscription}/>}
               <div className="live-plan-grid">
                 {[
                   ["Соло", "1 кабинет", "1 990", "solo"],
@@ -676,16 +732,18 @@ export function LiveRoot() {
                   <section className={`live-card${hasSubscription&&currentPlan?.id===id?' live-current-plan':''}`} key={name}>
                     <div className="live-plan-heading"><h2>{name}</h2>{hasSubscription&&currentPlan?.id===id&&<span className="live-plan-badge">Ваш тариф</span>}</div>
                     <p>{limit}</p>
-                    <strong>{price} ₽ / месяц</strong>
-                    {(user.testPurchasesEnabled||hasSubscription&&currentPlan?.id===id)&&<footer><Button disabled={hasSubscription&&currentPlan?.id===id} variant={hasSubscription&&currentPlan?.id===id?'secondary':'default'} onClick={()=>setPurchasePlan(id)}>{hasSubscription&&currentPlan?.id===id?'Текущий тариф':'Попробовать тариф'}</Button></footer>}
+                    <strong>{price} ₽ / 30 дней</strong>
+                    {(user.paymentsEnabled||user.testPurchasesEnabled||hasSubscription&&currentPlan?.id===id)&&<footer><Button disabled={!user.paymentsEnabled&&hasSubscription&&currentPlan?.id===id} variant={hasSubscription&&currentPlan?.id===id?'secondary':'default'} onClick={()=>setPurchasePlan(id)}>{user.paymentsEnabled?(hasSubscription&&currentPlan?.id===id?(user.subscription.isTest?'Оплатить 30 дней':'Продлить на 30 дней'):'Выбрать тариф'):hasSubscription&&currentPlan?.id===id?'Текущий тариф':'Попробовать тариф'}</Button></footer>}
                   </section>
                 ))}
               </div>
               <p className="live-subtitle">
                 {user.testPurchasesEnabled
                   ? "Тестовая покупка: без оплаты и списания денег. Подписка активируется на 30 дней для проверки подключения WB."
-                  : "Оплата пока не подключена."}
+                  : user.paymentsEnabled?"Оплата картой или через СБП. Разовый платёж за 30 дней, без автосписаний. Электронный чек — на почту аккаунта.":"Оплата пока не подключена."}
               </p>
+              {user.paymentsEnabled&&user.admin?.root&&<section className="live-card"><h2>Проверка оплаты</h2><p>Тестовый тариф · 10 ₽ · доступ на 30 дней, до 50 кабинетов. Доступен только владельцу сервиса.</p><footer><Button variant="secondary" onClick={()=>setPurchasePlan('test10')}>Тест оплаты · 10 ₽</Button></footer></section>}
+              {user.paymentsEnabled&&<Billing plan={purchasePlan} onClose={()=>setPurchasePlan(null)} show onReturn={()=>setView("subscription")}/>}
             </>
           ) : view === "stores" ? (
             <>
@@ -731,12 +789,15 @@ export function LiveRoot() {
                       >
                         Открыть заказы
                       </Button>
-                      {store.marketplace==='ozon'&&!store.employee&&<Button variant="secondary" onClick={()=>editLabel(store)}><Pencil size={16}/>Название клиента</Button>}
-                      {store.marketplace==='ozon'&&!store.employee&&<Button variant="secondary" onClick={()=>{setSelected(store.id);setView('ozon-marks')}}>КИЗ Ozon</Button>}
-                      <Button variant="secondary" onClick={()=>setView("access")}><KeyRound size={16}/>Выдать доступ</Button>
-                      <Button variant="secondary" onClick={()=>{setStoreToEdit(store);setReplacementToken('');setKeyError('');}}><KeyRound size={16}/>Заменить ключ</Button>
-                      <Button variant="ghost" className="live-store-remove" aria-label={"Удалить магазин "+store.name} onClick={()=>{setRemoveError("");setStoreToRemove(store)}}><Trash2 size={16}/>Удалить</Button>
+                      <Button variant="secondary" onClick={()=>setView("access")}><UserRoundPlus size={16}/>Доступ фулфилменту</Button>
+                      <DropdownMenu.Root><DropdownMenu.Trigger asChild><Button variant="ghost" className="live-store-more" aria-label={"Действия с магазином "+store.name}><MoreHorizontal size={19}/></Button></DropdownMenu.Trigger><DropdownMenu.Portal><DropdownMenu.Content className="profile-menu dark" align="end" sideOffset={8}>
+                        <DropdownMenu.Item className="profile-menu-item" onSelect={()=>{setStoreToEdit(store);setReplacementToken('');setKeyError('');}}><KeyRound size={16}/>Заменить ключ</DropdownMenu.Item>
+                        <DropdownMenu.Separator className="live-store-menu-separator"/>
+                        <DropdownMenu.Item className="profile-menu-item live-store-menu-remove" onSelect={()=>{setRemoveError("");setStoreToRemove(store)}}><Trash2 size={16}/>Удалить магазин</DropdownMenu.Item>
+                      </DropdownMenu.Content></DropdownMenu.Portal></DropdownMenu.Root>
                     </footer>
+                    {hasSubscription&&store.marketplace!=="ozon"&&store.status==="ready"&&<DefaultPickup account={user.email} store={store.id}/>}
+                    {hasSubscription&&<StoreWarehouseAccess storeId={store.id} storeName={store.name} ready={store.status==='ready'} onCreate={()=>{setTeam(undefined);setView("warehouses")}} onSaved={()=>{void loadStores()}}/>}
                   </section>
                 ))}
               </div>
@@ -746,12 +807,13 @@ export function LiveRoot() {
                     Подключить магазин
                   </h2>
                   <p>
-                    {connectMarket==='ozon'?'Укажите Client ID и API-ключ Ozon с доступом к информации о кабинете, складам, FBS-заказам и их сборке. Название магазина загрузится из Ozon.':'Вставьте персональный API-ключ WB с доступом к заказам FBS. Название магазина загрузится из WB.'}
+                    {connectMarket==='ozon'?'Укажите Client ID и API-ключ Seller API из кабинета Ozon.':'Для подключения Wildberries потребуется персональный API-ключ из кабинета продавца.'}
                   </p>
                   <form onSubmit={connect}>
                     <label htmlFor="connect-market">Маркетплейс</label><select id="connect-market" disabled={connecting} value={connectMarket} onChange={e=>{setConnectMarket(e.target.value as 'wb'|'ozon');setToken('');setClientId('');setNotice('');}}><option value="wb">Wildberries</option><option value="ozon">Ozon</option></select>
+                    <ConnectionPermissions market={connectMarket}/>
                     {connectMarket==='ozon'&&<><label htmlFor="ozon-client-id">Client ID Ozon</label><Input id="ozon-client-id" inputMode="numeric" autoComplete="off" maxLength={30} disabled={connecting} value={clientId} onChange={e=>setClientId(e.target.value.replace(/\D/g,''))} placeholder="Client ID из кабинета Ozon"/></>}
-                    <label htmlFor="live-token">API-ключ {connectMarket==='ozon'?'Ozon':'Wildberries'}</label>
+                    <label htmlFor="live-token">{connectMarket==='ozon'?'API-ключ Ozon':'Персональный API-ключ Wildberries'}</label>
                     <Input
                       id="live-token"
                       disabled={connecting}
@@ -769,7 +831,6 @@ export function LiveRoot() {
                       {connecting ? "Подключаем…" : "Подключить магазин"}
                     </Button>
                   </form>
-                  {connectMarket==='ozon'&&<p className="text-sm text-muted-foreground"><a href="https://docs.ozon.ru/api/seller/" target="_blank" rel="noreferrer">Где взять Client ID и API-ключ Ozon</a></p>}
                   {notice && <p role="status">{notice}</p>}
                   {!hasSubscription && (
                     <div className="mt-5">
@@ -900,25 +961,7 @@ export function LiveRoot() {
                     </div>
                     {current?.error && <p role="status">{current.error}</p>}
                     <footer>
-                      {result.total > 50 && (
-                        <>
-                          <Button
-                            variant="secondary"
-                            disabled={page === 1}
-                            onClick={() => setPage(page - 1)}
-                          >
-                            Назад
-                          </Button>
-                          <span>Страница {page}</span>
-                          <Button
-                            variant="secondary"
-                            disabled={page * 50 >= result.total}
-                            onClick={() => setPage(page + 1)}
-                          >
-                            Далее
-                          </Button>
-                        </>
-                      )}
+
                     </footer>
                   </>
                 )}

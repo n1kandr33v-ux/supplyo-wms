@@ -21,7 +21,7 @@ test("subscribed workspace persists warehouses, staff, accounting and receipts w
  assert.deepEqual((await read()).warehouses.data,[]);
  const warehouse={id:"warehouse-test",name:"Тестовый склад",city:"Казань",address:"Складская 1",staff:["employee@example.test"],staffNames:{"employee@example.test":"Сотрудник Тестовый"},staffRights:{"employee@example.test":["view","assembly"]}};
  assert.equal((await save("warehouses",0,[warehouse])).statusCode,200);
- assert.deepEqual((await read()).warehouses.data,[warehouse]);
+ assert.deepEqual((await read()).warehouses.data,[{...warehouse,wmsScopes:[]}]);
  assert.deepEqual((await read(other)).warehouses.data,[]);
  assert.equal((await save("warehouses",0,[])).statusCode,409);
  const blank={id:"income-1",kind:"income",warehouseId:warehouse.id,date:"2026-11-10",title:"Услуги",person:"Клиент",amount:5000,quantity:1,rate:0,paid:false,number:"",due:""};

@@ -1,0 +1,9 @@
+import './connection-permissions.css';
+export function ConnectionPermissions({market}:{market:'wb'|'ozon'}){
+ const ozon=market==='ozon';
+ return <aside className="connection-permissions" aria-label={'Параметры ключа '+(ozon?'Ozon':'Wildberries')}>
+  <div className="connection-permissions-heading"><h3>{ozon?'Ключ Seller API':'Персональный API-ключ'}</h3><span>Для подключения к supply</span></div>
+  <dl>{ozon?<><div><dt>Роли</dt><dd>Posting FBS · Product · Warehouse</dd></div><div><dt>Доступ</dt><dd>Чтение и изменение данных</dd></div></>:<><div><dt>Тип токена</dt><dd>Персональный</dd></div><div><dt>Категории</dt><dd>Маркетплейс · Контент</dd></div><div><dt>Доступ</dt><dd>Чтение и запись</dd></div></>}</dl>
+  <details key={market}><summary>Как создать ключ</summary>{ozon?<><ol><li>В кабинете Ozon Seller перейдите в «Настройки» → «API ключи» / «API интеграции» → Seller API.</li><li>Создайте отдельный ключ для supply. Выберите роли Posting FBS, Product и Warehouse с правом изменения данных.</li><li>Укажите Client ID и полученный ключ в форме подключения.</li></ol><p>Эти права используются для работы с заказами FBS, сборки, печати этикеток и обновления остатков.</p><a href="https://dev.ozon.ru/start/297-Kak-rabotaet-Seller-API-avtorizatsiia-nastroika-i-pervye-shagi/" target="_blank" rel="noopener noreferrer">Инструкция Ozon ↗</a></>:<><ol><li>В кабинете WB Партнёры перейдите в «Интеграции по API» → «Создать токен».</li><li>Выберите ручное подключение и тип токена «Персональный».</li><li>Отметьте категории «Маркетплейс» и «Контент», установите доступ «Чтение и запись».</li><li>Скопируйте полученный токен в форму подключения.</li></ol><p>«Маркетплейс» нужен для заказов, поставок и остатков, «Контент» — для информации о товарах.</p><a href="https://seller.wildberries.ru/instructions/ru/am/material/A-1600?recommended=true" target="_blank" rel="noopener noreferrer">Инструкция Wildberries ↗</a></>}</details>
+ </aside>;
+}

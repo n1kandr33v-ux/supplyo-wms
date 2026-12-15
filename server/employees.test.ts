@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {randomBytes} from "node:crypto";
 import {createApp} from "./app.ts";
-import {seal} from "./security.ts";
+import {digest,seal} from "./security.ts";
 
 test("employee inherits employer access only within assigned warehouse; rights, revocation and expiry are live",async()=>{
  const key=randomBytes(32),calls:string[]=[];
@@ -94,5 +94,79 @@ test("connecting another client preserves legacy single-warehouse employee acces
   assert.equal((await get(staff.headers,"/api/stores")).json().stores.length,0,"explicit empty binding overrides legacy inheritance");
   await db.query("UPDATE workspace_documents SET data=$2::jsonb WHERE user_id=$1 AND kind='warehouses'",[owner.id,JSON.stringify([warehouse,{...warehouse,id:"second",staff:[]}])]);
   assert.equal((await get(staff.headers,"/api/stores")).json().stores.length,0,"multiple physical warehouses require explicit assignment");
+  await db.query("UPDATE workspace_documents SET data=$2::jsonb WHERE user_id=$1 AND kind='warehouses'",[owner.id,JSON.stringify([warehouse])]);
+  const added=await post(owner.headers,'/api/workspace/warehouses',{version:1,data:[{...warehouse,staffNames:{'legacy-staff@example.test':'Staff'}},{...warehouse,id:'new-physical',staff:[],staffNames:{},staffRights:{}}]});assert.equal(added.statusCode,200,added.body);
+  const configured=(await get(owner.headers,'/api/workspace')).json().warehouses.data;
+  assert.deepEqual(configured[1].wmsScopes,[],'new physical warehouses start with no marketplace access');
+  assert.deepEqual(configured[0].wmsScopes,[{storeId:'grant-one',warehouseId:'47'}],'adding a warehouse preserves existing legacy grant');
+  assert.deepEqual((await get(staff.headers,'/api/stores')).json().stores.map((s:any)=>s.id),[originalId]);
+ }finally{await app.close()}
+});
+
+test('WB and own Ozon require explicit warehouse assignment, preserve legacy grants, and keep personal entitlement separate',async()=>{
+ const key=randomBytes(32),ozon=await import('./ozon.ts');
+ const {app,db}=await createApp({key,worker:false,testPurchases:true,ozon:{...ozon.ozonClient,warehouses:async()=>[{id:'70',name:'Ozon A'},{id:'80',name:'Ozon B'}]},wb:{seller:async()=>({sid:'s',name:'WB'}),orders:async()=>[],marketplace:async()=>[{id:47,name:'WB A'}]}});
+ const base={origin:'http://127.0.0.1:8095','x-supplyo-client':'web'};
+ const post=(h:any,url:string,payload:any={})=>app.inject({method:'POST',url,headers:h,payload});const get=(h:any,url:string)=>app.inject({url,headers:h});
+ const user=async(email:string,paid=false)=>{const r=await post(base,'/api/auth/register',{email,password:'Password-12345',name:email,phone:'+79991234567',consent:true});assert.equal(r.statusCode,200);const h={...base,cookie:String(r.headers['set-cookie']).split(';')[0]};if(paid)await post(h,'/api/subscription/test-purchase',{plan:'start'});return {h,id:(await db.query<any>('SELECT id FROM users WHERE email=$1',[email])).rows[0].id};};
+ try{
+  const boss=await user('assignment-boss@example.test',true),client=await user('assignment-client@example.test'),staff=await user('assignment-staff@example.test',true);
+  await db.query("INSERT INTO stores(id,user_id,credential,fingerprint,name,status,marketplace) VALUES('client-wb',$1,$2,'f-wb','Client WB','ready','wb'),('boss-ozon',$3,$4,'f-ozon','Boss Ozon','ready','ozon'),('personal',$5,$2,'f-personal','Personal WB','ready','wb')",[client.id,seal('fake-wb-token',key),boss.id,seal(JSON.stringify({clientId:'123',apiKey:'synthetic-ozon-key-long-enough'}),key),staff.id]);
+  await db.query("INSERT INTO client_access VALUES('wb-grant','client-wb',$1,'47','WB A','unique-hash',$2,$3,$4,$3,NULL)",[client.id,Date.now()+86400000,Date.now(),boss.id]);
+  const warehouse={id:'physical',name:'Team warehouse',city:'City',address:'Address',staff:['assignment-staff@example.test'],staffNames:{'assignment-staff@example.test':'Staff'},staffRights:{'assignment-staff@example.test':['view','assembly','stocks']}};
+  await db.query("INSERT INTO workspace_documents(user_id,kind,data,version) VALUES($1,'warehouses',$2::jsonb,1)",[boss.id,JSON.stringify([warehouse])]);
+  const before=(await get(staff.h,'/api/stores')).json().stores;assert.equal(before.filter((x:any)=>x.employee).length,1);assert.equal(before.find((x:any)=>x.employee).marketplace,'wb');assert.ok(before.some((x:any)=>x.id==='personal'));
+  const options=(await get(boss.h,'/api/workspace/bindings')).json().options;assert.ok(options.some((o:any)=>o.storeId==='boss-ozon'&&o.warehouseId==='70'));
+  const linked={...warehouse,wmsScopes:[{storeId:'wb-grant',warehouseId:'47'},{storeId:'boss-ozon',warehouseId:'70'}]};
+  const saved=await post(boss.h,'/api/workspace/warehouses',{version:1,data:[linked]});assert.equal(saved.statusCode,200,saved.body);
+  const after=(await get(staff.h,'/api/stores')).json().stores;assert.equal(after.filter((x:any)=>x.employee).length,2);const oz=after.find((x:any)=>x.employee&&x.marketplace==='ozon');assert.ok(oz);
+  assert.deepEqual((await get(staff.h,'/api/stores/'+oz.id+'/warehouses')).json().warehouses.map((x:any)=>x.id),['70']);
+  const duplicate=await post(boss.h,'/api/workspace/warehouses',{version:saved.json().version,data:[linked,{id:'second',name:'Second',city:'City',address:'Address',staff:[],wmsScopes:[{storeId:'boss-ozon',warehouseId:'70'}]}]});assert.equal(duplicate.statusCode,400,duplicate.body);
+  await db.query('DELETE FROM subscriptions WHERE user_id=$1',[staff.id]);assert.equal((await get(staff.h,'/api/stores/personal/orders')).statusCode,403,'employee membership must not unlock personal store orders');assert.equal((await get(staff.h,'/api/stores/'+oz.id+'/warehouses')).statusCode,200);
+  await db.query("INSERT INTO client_access(id,store_id,owner_id,warehouse_id,warehouse_name,code_hash,expires,created) VALUES('new-client-grant','client-wb',$1,'49','New warehouse',$2,$3,$4)",[client.id,digest('NEWCLIENT'),Date.now()+86400000,Date.now()]);
+  const redeemed=await post(boss.h,'/api/access/redeem',{code:'NEWCLIENT'});assert.equal(redeemed.statusCode,200,redeemed.body);
+  const withNew=(await get(staff.h,'/api/stores')).json().stores;assert.ok(withNew.some((x:any)=>x.employee&&x.warehouse_name==='New warehouse'),'new client automatically appears for existing single-warehouse staff');
+  const refreshed=(await get(boss.h,'/api/workspace')).json().warehouses;
+  assert.equal(refreshed.version,saved.json().version+1,'accepting client invalidates stale assignment forms');
+  const revoked=await post(boss.h,'/api/workspace/warehouses',{version:refreshed.version,data:[{...linked,wmsScopes:[{storeId:'wb-grant',warehouseId:'47'}]}]});assert.equal(revoked.statusCode,200,revoked.body);
+  assert.equal((await get(staff.h,'/api/stores/'+oz.id+'/warehouses')).statusCode,404);assert.equal((await get(staff.h,'/api/stores')).json().stores.filter((x:any)=>x.employee).length,1);
+  const second={id:'second-physical',name:'Second',city:'City',address:'Address',staff:[],wmsScopes:[]};
+  const snapshot=(await get(boss.h,'/api/workspace')).json().warehouses;
+  await db.query("UPDATE workspace_documents SET data=$2::jsonb WHERE user_id=$1 AND kind='warehouses'",[boss.id,JSON.stringify([...snapshot.data,second])]);
+  await db.query("INSERT INTO client_access(id,store_id,owner_id,warehouse_id,warehouse_name,code_hash,expires,created) VALUES('multi-client-grant','client-wb',$1,'50','Third warehouse',$2,$3,$4)",[client.id,digest('MULTICLIENT'),Date.now()+86400000,Date.now()]);
+  assert.equal((await post(boss.h,'/api/access/redeem',{code:'MULTICLIENT'})).statusCode,400,'multiple warehouses require selection');
+  assert.equal((await post(boss.h,'/api/access/redeem',{code:'MULTICLIENT',warehouseId:'foreign'})).statusCode,400,'foreign warehouse rejected without consuming code');
+  const assigned=await post(boss.h,'/api/access/redeem',{code:'MULTICLIENT',warehouseId:second.id});assert.equal(assigned.statusCode,200,assigned.body);
+  const final=(await get(boss.h,'/api/workspace')).json().warehouses.data;
+  assert.ok(final[1].wmsScopes.some((b:any)=>b.storeId==='multi-client-grant'));
+  assert.ok(!final[0].wmsScopes.some((b:any)=>b.storeId==='multi-client-grant'));
+  assert.ok(!(await get(staff.h,'/api/stores')).json().stores.some((x:any)=>x.warehouse_name==='Third warehouse'),'employees of another physical warehouse never inherit new client');
+
+ }finally{await app.close();}
+});
+
+
+test('new own store connection automatically reaches staff only for one physical and one marketplace warehouse',async()=>{
+ const key=randomBytes(32);const {app,db,tick}=await createApp({key,worker:false,testPurchases:true,wb:{seller:async()=>({sid:'auto-seller',name:'Own connected store'}),orders:async()=>[],marketplace:async()=>[{id:47,name:'Only marketplace warehouse'}]}});
+ const base={origin:'http://127.0.0.1:8095','x-supplyo-client':'web'};
+ const post=(h:any,url:string,payload:any)=>app.inject({method:'POST',url,headers:h,payload});
+ async function user(email:string){const r=await post(base,'/api/auth/register',{email,password:'Password-12345',name:email,phone:'+79991234567',consent:true});assert.equal(r.statusCode,200);return {...base,cookie:String(r.headers['set-cookie']).split(';')[0]};}
+ try{
+  const boss=await user('auto-boss@example.test'),staff=await user('auto-staff@example.test');
+  await post(boss,'/api/subscription/test-purchase',{plan:'start'});
+  const uid=(await db.query<any>("SELECT id FROM users WHERE email='auto-boss@example.test'")).rows[0].id;
+  const physical={id:'physical',name:'Only physical warehouse',city:'City',address:'Address',staff:['auto-staff@example.test'],staffNames:{'auto-staff@example.test':'Staff'},staffRights:{'auto-staff@example.test':['view','assembly']},wmsScopes:[]};
+  await db.query("INSERT INTO workspace_documents(user_id,kind,data,version) VALUES($1,'warehouses',$2::jsonb,1)",[uid,JSON.stringify([physical])]);
+  const connected=await post(boss,'/api/stores',{token:'auto-store-synthetic-token-123456'});assert.equal(connected.statusCode,202,connected.body);await tick();
+  const storeId=connected.json().id;const ws=(await app.inject({url:'/api/workspace',headers:boss})).json().warehouses;
+  assert.deepEqual(ws.data[0].wmsScopes,[{storeId,warehouseId:'47'}]);assert.equal(ws.version,2);
+  const entries=(await app.inject({url:'/api/stores',headers:staff})).json().stores;assert.equal(entries.length,1);assert.equal(entries[0].cabinet_id,storeId);assert.equal(entries[0].employee,true);
+  const {createEmployees}=await import('./employees.ts'),{createAccess}=await import('./access.ts');const employeeApi=createEmployees(db,await createAccess(db),async()=>[{id:'47',name:'A'},{id:'49',name:'B'}]);
+  const store=(await db.query<any>('SELECT * FROM stores WHERE id=$1',[storeId])).rows[0];
+  await db.query("UPDATE workspace_documents SET data=$2::jsonb WHERE user_id=$1 AND kind='warehouses'",[uid,JSON.stringify([physical])]);
+  await employeeApi.assignNewOwnStore(store);assert.equal((await employeeApi.list((await db.query<any>("SELECT id FROM users WHERE email='auto-staff@example.test'")).rows[0].id)).length,0,'multiple marketplace warehouses require explicit choice');
+  await db.query("UPDATE workspace_documents SET data=$2::jsonb WHERE user_id=$1 AND kind='warehouses'",[uid,JSON.stringify([physical,{...physical,id:'second',staff:[]}])]);
+  await employeeApi.assignNewOwnStore(store,[{id:'47',name:'Only'}]);
+  assert.deepEqual((await app.inject({url:'/api/workspace',headers:boss})).json().warehouses.data.map((w:any)=>w.wmsScopes),[[],[]],'multiple physical warehouses require explicit choice');
  }finally{await app.close()}
 });

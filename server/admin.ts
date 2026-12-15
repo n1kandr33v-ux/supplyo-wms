@@ -1,3 +1,6 @@
+import {kizToolEmails} from './kiz-tool.ts';
+import {freeLabels} from './kiz-credits.ts';
+import {adminUsage} from './admin-usage.ts';
 import type {FastifyInstance,FastifyRequest,FastifyReply} from 'fastify';
 import type {Database} from './database.ts';
 import {randomUUID} from 'node:crypto';
@@ -16,6 +19,44 @@ export async function registerAdmin(app:FastifyInstance,db:Database,userId:(req:
  async function authorize(req:FastifyRequest,reply:FastifyReply,permission:Permission){const uid=await userId(req),ctx=await context(uid);if(!uid){reply.code(401).send({error:'Войдите в аккаунт.'});return null}if(!ctx.permissions.includes(permission)){reply.code(403).send({error:'Нет доступа к этому разделу админ-панели.'});return null}return {uid,...ctx}}
  const paging=z.object({q:z.string().max(200).default(''),page:z.coerce.number().int().min(1).max(100000).default(1),fulfillmentId:z.string().max(150).default(''),storeId:z.string().max(150).default(''),marketplace:z.enum(['','wb','ozon']).default('')});
  app.get('/api/admin/me',async req=>context(await userId(req)));
+ app.get('/api/admin/kiz',async(req,reply)=>{
+  const actor=await authorize(req,reply,'orders.read');if(!actor)return;
+  if(!actor.root)return reply.code(403).send({error:'Только для главного администратора.'});
+  const {q,page}=paging.parse(req.query);
+  const days=z.object({days:z.coerce.number().refine(n=>[0,1,7,30].includes(n)).default(7)}).parse(req.query).days;
+  const now=Date.now();
+  const result=await db.query<any>(`WITH usage_stats AS (
+   SELECT user_id,count(*) FILTER(WHERE confirmed AND created >= $1)::int AS used,
+   count(*) FILTER(WHERE confirmed OR reserved_until>$2)::int AS taken,
+   max(created) FILTER(WHERE confirmed AND created >= $1) AS last_used
+   FROM kiz_label_usage GROUP BY user_id
+  ), payments AS (
+   SELECT user_id,applied_at,greatest(0,amount::bigint*100-refund_cents) AS cents,coalesce(kiz_price,50) AS price
+   FROM billing_payments WHERE plan='kiz' AND applied_at IS NOT NULL AND status<>'REFUNDED'
+  ), paid AS (
+   SELECT user_id,sum(cents/price) AS bought,
+   count(*) FILTER(WHERE applied_at >= $1 AND cents>0)::int AS topups,
+   sum(cents) FILTER(WHERE applied_at >= $1) AS income,
+   sum(cents/price) FILTER(WHERE applied_at >= $1) AS purchased
+   FROM payments GROUP BY user_id
+  ), clients AS (
+   SELECT u.id,u.name,u.email,coalesce(k.used,0) AS used,k.last_used::float8 AS last_used,
+   coalesce(p.topups,0) AS topups,coalesce(p.income,0)::float8/100 AS income,coalesce(p.purchased,0)::float8 AS purchased,
+   CASE WHEN lower(u.email)=ANY($4::text[]) THEN NULL ELSE greatest(0,$5::int+coalesce(p.bought,0)-coalesce(k.taken,0))::float8 END AS balance
+   FROM users u LEFT JOIN usage_stats k ON k.user_id=u.id LEFT JOIN paid p ON p.user_id=u.id
+   WHERE (k.used>0 OR p.topups>0) AND (u.email ILIKE $3 OR u.name ILIKE $3)
+  )
+  SELECT count(*)::int AS total,count(*) FILTER(WHERE used>0)::int AS active,
+   coalesce(sum(used),0)::int AS used,coalesce(sum(topups),0)::int AS topups,coalesce(sum(income),0) AS income,
+   coalesce((SELECT json_agg(r) FROM (SELECT * FROM clients ORDER BY used DESC,income DESC,id LIMIT 50 OFFSET $6) r),'[]'::json) AS rows
+   FROM clients`,[days?now-days*86400000:0,now,'%'+q+'%',kizToolEmails,freeLabels,(page-1)*50]);
+  return reply.header('Cache-Control','no-store').send(result.rows[0]);
+ });
+ app.get('/api/admin/usage',async(req,reply)=>{
+  if(!await authorize(req,reply,'orders.read'))return;
+  const {q,page}=paging.parse(req.query),{days}=z.object({days:z.coerce.number().refine(n=>n===7||n===30).default(7)}).parse(req.query);
+  return adminUsage(db,q,page,days,root);
+ });
  app.get('/api/admin/users',async(req,reply)=>{
   if(!await authorize(req,reply,'users.read'))return;
   const {q,page}=paging.parse(req.query),params=['%'+q+'%',(page-1)*50];

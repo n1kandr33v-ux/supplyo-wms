@@ -9,4 +9,8 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $supplyOutput) -Force | O
 if($LASTEXITCODE -ne 0){throw 'Agent build failed'}
 $supplyRepo=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Copy-Item -LiteralPath $supplyOutput -Destination (Join-Path $supplyRepo 'public/downloads/supply-print-agent.exe') -Force
+$supplySetup=Join-Path $PSScriptRoot 'build/supply-print-agent-setup.exe'
+& $supplyCompiler /nologo /target:winexe /platform:anycpu /optimize+ "/out:$supplySetup" "/win32icon:$supplyIcon" "/resource:$supplyOutput,SupplyPrintAgent.exe" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll (Join-Path $PSScriptRoot 'Setup.cs')
+if($LASTEXITCODE -ne 0){throw 'Agent installer build failed'}
+Copy-Item -LiteralPath $supplySetup -Destination (Join-Path $supplyRepo 'public/downloads/supply-print-agent-setup.exe') -Force
 Get-FileHash -LiteralPath $supplyOutput -Algorithm SHA256 | Select-Object Algorithm,Hash

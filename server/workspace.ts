@@ -1,3 +1,4 @@
+import {readGoogleSheet} from './google-sheet-import.ts';
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
@@ -20,24 +21,29 @@ const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
   return Number.isFinite(+parsed) && parsed.toISOString().slice(0,10) === value;
 });
 const workItem = z.object({title: text.trim().min(1), quantity: z.number().positive().max(1e9), rate: z.number().positive().max(1e9)});
-const priceService=z.object({id,title:text.trim().min(1),unit:z.string().trim().min(1).max(30),rate:z.number().min(0).max(1e9).refine(n=>Math.abs(n*100-Math.round(n*100))<0.00001)});
-const invoiceItem=z.object({serviceId:id,title:text.trim().min(1),unit:z.string().trim().min(1).max(30),quantity:z.number().positive().max(1e9).refine(n=>Math.abs(n*1000-Math.round(n*1000))<0.0001),rate:priceService.shape.rate});
+const priceService=z.object({id,mode:z.enum(["fbo","fbs"]).optional(),title:text.trim().min(1),unit:z.string().trim().min(1).max(30),rate:z.number().min(0).max(1e9).refine(n=>Math.abs(n*100-Math.round(n*100))<0.00001)});
+const invoiceItem=z.object({serviceId:id,lineId:id.optional(),custom:z.boolean().optional(),stage:text.optional(),note:text.optional(),title:text.trim().min(1),unit:z.string().trim().min(1).max(30),quantity:z.number().positive().max(1e9).refine(n=>Math.abs(n*1000-Math.round(n*1000))<0.0001),rate:priceService.shape.rate});
 const pricesSchema=z.array(priceService).max(500).refine(rows=>new Set(rows.map(r=>r.id)).size===rows.length);
+const digits=(pattern:RegExp)=>z.union([z.string().regex(pattern),z.literal('')]).optional();
+const party=z.object({name:text,inn:digits(/^(\d{10}|\d{12})$/).unwrap(),kpp:digits(/^\d{9}$/),address:text.optional(),bank:text.optional(),bik:digits(/^\d{9}$/),account:digits(/^\d{20}$/),correspondent:digits(/^\d{20}$/)});
+const invoiceProfiles=z.array(z.object({key:text.trim().min(1),party,tax:z.string().max(80).optional()})).max(2000).refine(rows=>new Set(rows.map(r=>r.key)).size===rows.length);
 const entry = z.object({
-  id, kind: z.enum(["income", "expense", "work", "invoice"]), warehouseId: id,
-  date, title: text.trim().min(1), person: text, amount: z.number().positive().max(1e12),
+  id, kind: z.enum(["income", "expense", "work", "invoice", "opening"]), warehouseId: id,
+  date, title: text.trim().min(1), person: text, amount: z.number().min(0).max(1e12),
   quantity: z.number().finite().nonnegative(), rate: z.number().finite().nonnegative(),
   paid: z.boolean(), number: text, due: z.union([date, z.literal("")]),
   employeeEmail: z.string().email().optional(), category: text.optional(),
+  invoiceParties:z.object({seller:party,buyer:party,tax:z.string().max(80)}).optional(),
+  invoiceSource:z.object({kind:z.enum(['excel','google','pdf']),name:z.string().max(250),url:z.string().url().max(2048).refine(v=>{try{const u=new URL(v);return u.protocol==='https:'&&u.hostname==='docs.google.com'&&/^\/spreadsheets\/d\//.test(u.pathname)&&!u.username&&!u.password&&!u.port;}catch{return false;}}).optional()}).optional(),
   recordedAt: z.string().datetime().optional(), workItems: z.array(workItem).min(1).max(100).optional(),
-  invoiceItems:z.array(invoiceItem).min(1).max(500).refine(rows=>new Set(rows.map(r=>r.serviceId)).size===rows.length).optional(),
+  invoiceItems:z.array(invoiceItem).min(1).max(500).refine(rows=>new Set(rows.map(r=>r.lineId||r.serviceId)).size===rows.length).optional(),
   documents: z.array(z.object({id: z.string().uuid(), name: text})).max(30).optional(),
-}).refine(row=>row.kind!=='invoice'||!row.invoiceItems||row.amount===invoiceTotal(row.invoiceItems),{message:'Сумма счёта не совпадает с расчётом услуг.'});
+}).refine(row=>row.kind==='opening'||row.amount>0).refine(row=>row.kind!=='invoice'||!row.invoiceItems||row.amount===invoiceTotal(row.invoiceItems),{message:'Сумма счёта не совпадает с расчётом услуг.'});
 const unique = (rows: {id:string}[]) => new Set(rows.map(row=>row.id)).size === rows.length;
 const warehousesSchema = z.array(warehouse).max(100).refine(unique).refine(rows => rows.every(row =>
   new Set(row.staff).size === row.staff.length && row.staff.every(email => !!row.staffNames?.[email]?.trim() && !!row.staffRights?.[email]?.length)
 ));
-const entriesSchema = z.array(entry).max(10000).refine(unique);
+const entriesSchema = z.array(entry).max(10000).refine(unique).refine(rows=>{const opening=rows.filter(row=>row.kind==='opening');return new Set(opening.map(row=>row.warehouseId)).size===opening.length;});
 
 /** Owner-scoped documents. Versions prevent a stale tab from overwriting saved changes. */
 export async function registerWorkspace(app: FastifyInstance, db: Database, userId: (req: FastifyRequest)=>Promise<string|null>, employees:Employees, entitlement:(uid:string|null)=>Promise<{active:boolean}>) {
@@ -60,12 +66,17 @@ export async function registerWorkspace(app: FastifyInstance, db: Database, user
     if(!uid||!(await entitlement(uid)).active){reply.code(403).send({error:"Выберите доступный склад сотрудника."});return null}
     return {uid};
   }
+  app.post('/api/workspace/import/google',async(req,reply)=>{
+    const ctx=await context(req,reply);if(!ctx)return;if(ctx.member)return reply.code(403).send({error:'Импорт выполняет владелец рабочего пространства.'});
+    const {url}=z.object({url:z.string().url().max(2048)}).parse(req.body);
+    try{return {csv:await readGoogleSheet(url)};}catch(e){return reply.code(400).send({error:(e as Error).message});}
+  });
   app.get("/api/workspace", async (req,reply) => {
     const ctx=await context(req,reply);if(!ctx)return;
     const rows=(await db.query<{kind:string;data:any[];version:number}>("SELECT kind,data,version FROM workspace_documents WHERE user_id=$1",[ctx.uid])).rows;
     const doc=(kind:string)=>rows.find(row=>row.kind===kind) || {data:[],version:0};
     const warehouses=doc("warehouses");
-    return {warehouses:ctx.member?{...warehouses,data:warehouses.data.filter(w=>w.id===ctx.member!.warehouse.id)}:warehouses,accounting:ctx.member?{data:[],version:0}:doc("accounting"),prices:ctx.member?{data:[],version:0}:doc('prices'),clientServices:ctx.member?{data:[],version:0}:doc('clientServices')};
+    return {warehouses:ctx.member?{...warehouses,data:warehouses.data.filter(w=>w.id===ctx.member!.warehouse.id)}:warehouses,accounting:ctx.member?{data:[],version:0}:doc("accounting"),prices:ctx.member?{data:[],version:0}:doc('prices'),clientServices:ctx.member?{data:[],version:0}:doc('clientServices'),invoiceProfiles:ctx.member?{data:[],version:0}:doc('invoiceProfiles')};
   });
   app.post('/api/workspace/prices',async(req,reply)=>{
     const ctx=await context(req,reply);if(!ctx)return;if(ctx.member)return reply.code(403).send({error:'Прайс изменяет владелец фулфилмента.'});
@@ -89,6 +100,17 @@ export async function registerWorkspace(app: FastifyInstance, db: Database, user
     });
     return result||reply.code(409).send({error:'Постоянные услуги изменились в другом окне. Обновите страницу.'});
   });
+  app.post('/api/workspace/invoiceProfiles',{bodyLimit:6*1024*1024},async(req,reply)=>{
+    const ctx=await context(req,reply);if(!ctx)return;
+    if(ctx.member)return reply.code(403).send({error:'Реквизиты изменяет владелец рабочего пространства.'});
+    const body=z.object({version:z.number().int().nonnegative(),data:invoiceProfiles}).parse(req.body);
+    const result=await db.transaction(async tx=>{
+      await tx.query("INSERT INTO workspace_documents(user_id,kind,data) VALUES($1,'invoiceProfiles','[]') ON CONFLICT DO NOTHING",[ctx.uid]);
+      const row=(await tx.query<{version:number}>("UPDATE workspace_documents SET data=$3::jsonb,version=version+1 WHERE user_id=$1 AND kind='invoiceProfiles' AND version=$2 RETURNING version",[ctx.uid,body.version,JSON.stringify(body.data)])).rows[0];
+      return row||null;
+    });
+    return result||reply.code(409).send({error:'Реквизиты изменились в другом окне. Обновите страницу.'});
+  });
   app.post("/api/workspace/:kind", {bodyLimit: 6*1024*1024}, async (req, reply) => {
     const kind=z.enum(["warehouses","accounting"]).parse((req.params as {kind:string}).kind);
     const body=z.object({version:z.number().int().nonnegative(),data:kind==="warehouses"?warehousesSchema:entriesSchema}).parse(req.body);
@@ -103,7 +125,7 @@ export async function registerWorkspace(app: FastifyInstance, db: Database, user
         return reply.code(403).send({error:"Нельзя изменять привязку кабинетов или собственные права. Обратитесь к владельцу склада."});
     }else if(kind==="warehouses" && (body.data as z.infer<typeof warehouse>[]).some(w=>w.wmsScopes?.length)){
       const available=await employees.options(uid);
-      if((body.data as z.infer<typeof warehouse>[]).some(w=>w.wmsScopes?.some(b=>!available.some(a=>a.storeId===b.storeId&&a.warehouseId===b.warehouseId))))return reply.code(400).send({error:"Выберите доступные кабинеты и склады WB."});
+      if((body.data as z.infer<typeof warehouse>[]).some(w=>w.wmsScopes?.some(b=>!available.some(a=>a.storeId===b.storeId&&a.warehouseId===b.warehouseId))))return reply.code(400).send({error:"Выберите доступные кабинеты и склады WB или Ozon."});
     }
     const result=await db.transaction(async tx=>{
       await tx.query("INSERT INTO workspace_documents(user_id,kind,data) VALUES($1,'warehouses','[]'),($1,'accounting','[]') ON CONFLICT DO NOTHING",[uid]);
@@ -113,6 +135,23 @@ export async function registerWorkspace(app: FastifyInstance, db: Database, user
       if(current.version!==body.version) return {status:409,error:"Данные изменились в другом окне. Обновите раздел перед сохранением."};
       if(ctx.member)body.data=(current.data as {id:string}[]).map(w=>w.id===ctx.member!.warehouse.id?body.data[0]:w) as typeof body.data;
       const warehouses=(kind==="warehouses"?body.data:docs.find(doc=>doc.kind==="warehouses")!.data) as z.infer<typeof warehouse>[];
+      if(kind==='warehouses'&&!ctx.member){
+        const previous=current.data as z.infer<typeof warehouse>[];
+        if(!previous.length&&warehouses.length===1&&warehouses[0].wmsScopes===undefined){
+          warehouses[0].wmsScopes=(await tx.query<{storeId:string;warehouseId:string}>(`SELECT a.id AS "storeId",a.warehouse_id AS "warehouseId" FROM client_access a JOIN stores s ON s.id=a.store_id WHERE a.fulfillment_id=$1 AND a.revoked IS NULL AND s.status<>'removed'`,[uid])).rows;
+        }
+        for(const w of warehouses)if(!previous.some(old=>old.id===w.id)&&w.wmsScopes===undefined)w.wmsScopes=[];
+        // Preserve existing delegated access when a legacy team adds another physical warehouse.
+        if(previous.length===1&&previous[0].wmsScopes===undefined&&warehouses.length>1){
+          const legacy=warehouses.find(w=>w.id===previous[0].id);
+          if(legacy&&legacy.wmsScopes===undefined){
+            const explicit=new Set(warehouses.flatMap(w=>(w.wmsScopes||[]).map(b=>JSON.stringify([b.storeId,b.warehouseId]))));
+            legacy.wmsScopes=(await tx.query<{storeId:string;warehouseId:string}>(`SELECT a.id AS "storeId",a.warehouse_id AS "warehouseId" FROM client_access a JOIN stores s ON s.id=a.store_id WHERE a.fulfillment_id=$1 AND a.revoked IS NULL AND s.status<>'removed'`,[uid])).rows.filter(b=>!explicit.has(JSON.stringify([b.storeId,b.warehouseId])));
+          }
+        }
+        const assigned=new Set<string>();
+        for(const w of warehouses)for(const b of w.wmsScopes||[]){const key=JSON.stringify([b.storeId,b.warehouseId]);if(assigned.has(key))return {status:400,error:'Один склад маркетплейса можно назначить только одному складу фулфилмента.'};assigned.add(key);}
+      }
       if(kind==='warehouses')for(const old of current.data as {id:string}[]){
         if(!warehouses.some(w=>w.id===old.id)&&(await tx.query('SELECT 1 FROM internal_stock_items WHERE location=$1 LIMIT 1',[JSON.stringify(['physical',uid,old.id])])).rows.length)
           return {status:409,error:'Нельзя удалить склад с товарами внутреннего учёта.'};
@@ -120,10 +159,11 @@ export async function registerWorkspace(app: FastifyInstance, db: Database, user
       const accounting=(kind==="accounting"?body.data:docs.find(doc=>doc.kind==="accounting")!.data) as z.infer<typeof entry>[];
       if(kind==='accounting'){
         const prices=(await tx.query<any>("SELECT data FROM workspace_documents WHERE user_id=$1 AND kind='prices' FOR SHARE",[uid])).rows[0]?.data||[];
-        for(const invoice of accounting.filter(r=>r.kind==='invoice'&&r.invoiceItems)){
+        for(const invoice of accounting.filter(r=>r.kind==='invoice'&&r.invoiceItems&&!r.invoiceSource)){
           const old=(current.data as z.infer<typeof entry>[]).find(r=>r.id===invoice.id&&r.kind==='invoice');
           for(const item of invoice.invoiceItems!){
-            const prior=old?.invoiceItems?.find(i=>i.serviceId===item.serviceId);
+            if(item.custom)continue;
+            const prior=old?.invoiceItems?.find(i=>i.serviceId===item.serviceId&&i.title===item.title&&i.unit===item.unit&&i.rate===item.rate);
             if(prior&&prior.title===item.title&&prior.unit===item.unit&&prior.rate===item.rate)continue;
             if(!prices.some((p:any)=>p.id===item.serviceId&&p.title===item.title&&p.unit===item.unit&&p.rate===item.rate))return {status:409,error:'Прайс изменился. Обновите услуги счёта перед сохранением.'};
           }

@@ -9,7 +9,9 @@ import { marketplace } from "./wb.ts";
 import type { Access } from "./access.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { placementJoin } from "./placement.ts";
+import {createKizUploader} from './kiz-upload.ts';
 import { createKizChecker } from "./kiz-check.ts";
+import {attachOrderBatches} from './wb-order-batches.ts';
 export async function repairOpenKizStatuses(db: Database) {
   // Repair only open supplies: old versions ignored optionalMeta.sgtin.
   // Keep the label and print receipt; a missing KIZ still needs to be scanned.
@@ -35,7 +37,7 @@ export async function registerFulfillment(
     `CREATE TABLE IF NOT EXISTS fulfillment_supplies(store_id text REFERENCES stores(id),id text,name text,closed boolean DEFAULT false,created text,PRIMARY KEY(store_id,id)); CREATE TABLE IF NOT EXISTS fulfillment_items(store_id text, id text,supply_id text,snapshot jsonb,printed boolean DEFAULT false,kiz text,decision text,status text DEFAULT 'Ожидает',label text,PRIMARY KEY(store_id,id));`,
   );
   await db.exec("ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS warehouse_id text");
-  await db.exec("ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS destination text; ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS boxes integer; ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS delivered_at text");
+  await db.exec("ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS shipping_address text; ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS destination text; ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS boxes integer; ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS delivered_at text; ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS delivered_order_count integer");
   await db.exec("ALTER TABLE fulfillment_supplies ADD COLUMN IF NOT EXISTS shipping_printed_at text; CREATE TABLE IF NOT EXISTS fulfillment_shipping_labels(store_id text,supply_id text,stickers jsonb NOT NULL,PRIMARY KEY(store_id,supply_id))");
   await db.exec(`CREATE TABLE IF NOT EXISTS fulfillment_print_batches(
     id text PRIMARY KEY,store_id text NOT NULL,supply_id text NOT NULL,barcode text NOT NULL,
@@ -50,6 +52,7 @@ export async function registerFulfillment(
     id text PRIMARY KEY,store_id text NOT NULL,source_id text NOT NULL,target_id text,request_hash text NOT NULL,
     state text NOT NULL,saved jsonb NOT NULL,created_at timestamptz NOT NULL DEFAULT now())`);
   await repairOpenKizStatuses(db);
+  await db.exec(`CREATE TABLE IF NOT EXISTS fulfillment_add_operations(id text PRIMARY KEY,store_id text NOT NULL,request_hash text NOT NULL,supply_id text,orders jsonb NOT NULL,state text NOT NULL DEFAULT 'creating')`);
   await db.exec("ALTER TABLE fulfillment_items ADD COLUMN IF NOT EXISTS kiz_revision integer NOT NULL DEFAULT 0");
   await db.exec("ALTER TABLE fulfillment_items ADD COLUMN IF NOT EXISTS sticker_text text");
   await db.exec(`CREATE TABLE IF NOT EXISTS mobile_pick_notes(
@@ -91,7 +94,8 @@ export async function registerFulfillment(
   });
   async function store(req: any, reply: any) {
     const uid = await userId(req);
-    const employee = access && String(req.params.id).startsWith("staff.") ? await access.resolve(uid,req.params.id) : undefined;
+    const resolved=access?await access.resolve(uid,req.params.id):undefined;
+    const employee=resolved?.employee?resolved:undefined;
     const sub = await db.query(
       "SELECT 1 FROM subscriptions WHERE user_id=$1 AND expires>$2",
       [uid, Date.now()],
@@ -127,6 +131,7 @@ export async function registerFulfillment(
   const call = (s: any, path: string, method = "GET", body?: unknown) =>
     transport(unseal(s.credential, key), path, method, body);
   const checkKiz = createKizChecker(db, (s, orders) => call(s, "/api/marketplace/v3/orders/meta", "POST", {orders}));
+  const kizUploader=await createKizUploader(db,(s,order,code)=>call(s,`/api/v3/orders/${order}/meta/sgtin`,'PUT',{sgtins:[code]}),checkKiz);
   async function reservedForBatch(storeId: string, orderId: string) {
     return (await db.query(`SELECT 1 FROM fulfillment_print_batches b,
       jsonb_array_elements(b.jobs) j WHERE b.store_id=$1 AND b.completed=false AND j->>'orderId'=$2`,
@@ -136,6 +141,10 @@ export async function registerFulfillment(
     const s = await store(req, reply);
     if (!s) return;
     return {
+      pendingAdditions:(await db.query(`SELECT o.id AS operation_id,o.supply_id,s.name,jsonb_array_length(o.orders) AS total,
+        (SELECT count(*)::int FROM fulfillment_items i WHERE i.store_id=o.store_id AND i.supply_id=o.supply_id AND EXISTS(SELECT 1 FROM jsonb_array_elements(o.orders) j WHERE j->>'id'=i.id)) AS completed
+        FROM fulfillment_add_operations o JOIN fulfillment_supplies s ON s.store_id=o.store_id AND s.id=o.supply_id
+        WHERE o.store_id=$1 AND o.state='prepared' AND s.closed=false AND s.wb_removed=false AND ($2='' OR s.warehouse_id=$2)`,[s.id,s.scope??''])).rows,
       supplies: (
         await db.query(
           `SELECT s.* FROM fulfillment_supplies s WHERE store_id=$1 AND wb_removed=false AND ($2='' OR warehouse_id=$2 OR (warehouse_id IS NULL
@@ -202,14 +211,14 @@ export async function registerFulfillment(
     let running = stickerLoads.get(cacheKey);
     if (!running) {
       running = (async () => {
-        const missing = (await db.query<{id:string}>("SELECT id FROM fulfillment_items WHERE store_id=$1 AND supply_id=$2 AND sticker_text IS NULL ORDER BY id",[s.id,id])).rows;
+        const missing = (await db.query<{id:string}>("SELECT id FROM fulfillment_items WHERE store_id=$1 AND supply_id=$2 AND (sticker_text IS NULL OR label IS NULL) ORDER BY id",[s.id,id])).rows;
         for (let offset=0; offset<missing.length; offset+=100) {
           const batch=missing.slice(offset,offset+100), requested=new Set(batch.map(i=>i.id));
           const data:any=await call(s,'/api/v3/orders/stickers?type=png&width=58&height=40','POST',{orders:batch.map(i=>Number(i.id))});
           for (const sticker of data.stickers ?? []) {
             if (!requested.has(String(sticker.orderId))) continue;
-            const text=stickerText(sticker); if (!text) continue;
-            await db.query("UPDATE fulfillment_items SET sticker_text=$3 WHERE store_id=$1 AND id=$2",[s.id,String(sticker.orderId),text]);
+            const text=stickerText(sticker);
+            await db.query("UPDATE fulfillment_items SET sticker_text=COALESCE($3,sticker_text),label=COALESCE($4,label) WHERE store_id=$1 AND id=$2",[s.id,String(sticker.orderId),text,sticker.file||null]);
           }
         }
       })().finally(()=>stickerLoads.delete(cacheKey));
@@ -218,15 +227,42 @@ export async function registerFulfillment(
     await running;
     return {ok:true};
   });
-  app.post("/api/stores/:id/supplies/create", async (req, reply) => {
+  async function attach(s:any,id:string,orders:any[],resume=false){
+    const path=`/api/marketplace/v3/supplies/${encodeURIComponent(id)}`;
+    await attachOrderBatches(orders,ids=>call(s,path+'/orders','PATCH',{orders:ids}),async()=>z.object({orderIds:z.array(z.number().int().nonnegative())}).parse(await call(s,path+'/order-ids')).orderIds,async batch=>{
+      if(!batch.length)return;
+      await db.transaction(async tx=>{for(const o of batch){
+        const saved=await tx.query("INSERT INTO fulfillment_items(store_id,id,supply_id,snapshot) VALUES($1,$2,$3,$4) ON CONFLICT(store_id,id) DO UPDATE SET supply_id=$3,snapshot=$4,printed=false,kiz=NULL,decision=NULL,status='Ожидает',label=NULL,sticker_text=NULL,kiz_revision=fulfillment_items.kiz_revision+1 WHERE fulfillment_items.supply_id IS NULL RETURNING id",[s.id,String(o.id),id,JSON.stringify(o)]);
+        if(!saved.rows.length&&!(await tx.query('SELECT 1 FROM fulfillment_items WHERE store_id=$1 AND id=$2 AND supply_id=$3',[s.id,String(o.id),id])).rows.length)throw Error('Заказ уже находится в другой поставке.');
+        await tx.query('DELETE FROM orders WHERE store_id=$1 AND id=$2',[s.id,String(o.id)]);
+      }});
+    },resume);
+    await db.query(`UPDATE fulfillment_add_operations o SET state='done' WHERE o.store_id=$1 AND o.supply_id=$2 AND o.state='prepared'
+      AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(o.orders) j WHERE NOT EXISTS(SELECT 1 FROM fulfillment_items i WHERE i.store_id=o.store_id AND i.supply_id=o.supply_id AND i.id=j->>'id'))`,[s.id,id]);
+  }
+  app.post("/api/stores/:id/supplies/create",{bodyLimit:262144}, async (req, reply) => {
     const s = await store(req, reply);
     if (!s) return;
     const input = z
       .object({
-        orders: z.array(z.string().regex(/^\d+$/)).min(1).max(100),
+        orders: z.array(z.string().regex(/^\d+$/)).min(1).max(10000).refine(ids=>new Set(ids).size===ids.length),
+        operationId:z.string().uuid().optional(),
         name: z.string().trim().min(1).max(100),
       })
       .parse(req.body);
+    const operationId=input.operationId||randomUUID(),requestHash=createHash('sha256').update(JSON.stringify({orders:[...input.orders].sort(),name:input.name})).digest('hex');
+    const operation=(await db.query<any>('SELECT * FROM fulfillment_add_operations WHERE id=$1',[operationId])).rows[0];
+    if(operation){
+      if(operation.store_id!==s.id||operation.request_hash!==requestHash)return reply.code(409).send({error:'Этот запрос уже использован для другой операции.'});
+      if(!operation.supply_id)return reply.code(409).send({error:'Создание поставки не подтверждено. Проверьте список поставок WB перед новой попыткой.'});
+      if(!await supplyAllowed(s,operation.supply_id,reply))return;
+      if(operation.state==='done')return {id:operation.supply_id};
+      const target=z.object({done:z.boolean()}).parse(await call(s,`/api/v3/supplies/${encodeURIComponent(operation.supply_id)}`));
+      if(target.done)return reply.code(409).send({error:'Поставка уже передана в доставку.'});
+      await attach(s,operation.supply_id,operation.orders,true);
+      await db.query("UPDATE fulfillment_add_operations SET state='done' WHERE id=$1",[operationId]);
+      return {id:operation.supply_id};
+    }
     const existing = await db.query(
       "SELECT id FROM fulfillment_items WHERE store_id=$1 AND id=ANY($2::text[]) AND supply_id IS NOT NULL",
       [s.id, input.orders],
@@ -249,10 +285,12 @@ export async function registerFulfillment(
       return reply
         .code(400)
         .send({ error: "В поставке могут быть заказы только одного склада." });
+    if(new Set(orders.map((order:any)=>order.options?.isB2B===true)).size>1)
+      return reply.code(400).send({error:"Заказы физлиц и юрлиц нужно собирать в отдельных поставках. Обновите список и выберите нужную группу."});
     if (
       new Set(
         orders.map((o: any) =>
-          JSON.stringify([o.cargoType, o.crossBorderType, o.options?.isB2B]),
+          JSON.stringify([o.cargoType, o.crossBorderType, o.options?.isB2B===true]),
         ),
       ).size !== 1
     )
@@ -262,6 +300,7 @@ export async function registerFulfillment(
           error:
             "Заказы имеют несовместимые типы доставки. Создайте отдельные поставки.",
         });
+    await db.query('INSERT INTO fulfillment_add_operations(id,store_id,request_hash,orders) VALUES($1,$2,$3,$4)',[operationId,s.id,requestHash,JSON.stringify(orders)]);
     const supply: any = await call(s, "/api/v3/supplies", "POST", {
       name: input.name,
     });
@@ -270,54 +309,49 @@ export async function registerFulfillment(
       "INSERT INTO fulfillment_supplies(store_id,id,name,created,warehouse_id) VALUES($1,$2,$3,$4,$5)",
       [s.id, supply.id, input.name, new Date().toISOString(),String(orders[0].warehouseId)],
     );
-    await call(
-      s,
-      `/api/marketplace/v3/supplies/${encodeURIComponent(supply.id)}/orders`,
-      "PATCH",
-      { orders: orders.map((o: any) => o.id) },
-    );
-    await db.transaction(async (tx) => {
-      for (const o of orders) {
-        await tx.query(
-          "INSERT INTO fulfillment_items(store_id,id,supply_id,snapshot) VALUES($1,$2,$3,$4) ON CONFLICT(store_id,id) DO UPDATE SET supply_id=$3,snapshot=$4,printed=false,kiz=NULL,decision=NULL,status='Ожидает',label=NULL,sticker_text=NULL,kiz_revision=fulfillment_items.kiz_revision+1",
-          [s.id, String(o.id), supply.id, JSON.stringify(o)],
-        );
-        await tx.query("DELETE FROM orders WHERE store_id=$1 AND id=$2", [
-          s.id,
-          String(o.id),
-        ]);
-      }
-    });
+    await db.query("UPDATE fulfillment_add_operations SET supply_id=$2,state='prepared' WHERE id=$1",[operationId,supply.id]);
+    await attach(s,supply.id,orders);
+    await db.query("UPDATE fulfillment_add_operations SET state='done' WHERE id=$1",[operationId]);
     return { id: supply.id };
   });
-  app.post("/api/stores/:id/supplies/:supply/add",async(req,reply)=>{
+  app.post("/api/stores/:id/supplies/:supply/add",{bodyLimit:262144},async(req,reply)=>{
     const s=await store(req,reply);if(!s)return;
     const id=(req.params as {supply:string}).supply;
     if(!await supplyAllowed(s,id,reply))return;
     const supply=(await db.query<any>("SELECT * FROM fulfillment_supplies WHERE store_id=$1 AND id=$2",[s.id,id])).rows[0];
     if(supply.closed)return reply.code(409).send({error:"Поставка уже передана в доставку."});
-    const {orders:ids}=z.object({orders:z.array(z.string().regex(/^\d+$/)).min(1).max(100).refine(ids=>new Set(ids).size===ids.length)}).parse(req.body);
-    if((await db.query("SELECT 1 FROM fulfillment_items WHERE store_id=$1 AND id=ANY($2::text[]) AND supply_id IS NOT NULL",[s.id,ids])).rows.length)return reply.code(409).send({error:"Заказ уже добавлен в поставку. Обновите список."});
-    const fresh:any=await call(s,"/api/v3/orders/new"),orders=fresh.orders.filter((o:any)=>ids.includes(String(o.id)));
+    const {orders:ids}=z.object({orders:z.array(z.string().regex(/^\d+$/)).min(1).max(10000).refine(ids=>new Set(ids).size===ids.length)}).parse(req.body);
+    if((await db.query("SELECT 1 FROM fulfillment_items WHERE store_id=$1 AND id=ANY($2::text[]) AND supply_id IS NOT NULL AND supply_id<>$3",[s.id,ids,id])).rows.length)return reply.code(409).send({error:"Заказ уже добавлен в поставку. Обновите список."});
+    const fresh:any=await call(s,"/api/v3/orders/new"),already=(await db.query<any>('SELECT snapshot FROM fulfillment_items WHERE store_id=$1 AND supply_id=$2 AND id=ANY($3::text[])',[s.id,id,ids])).rows.map(r=>r.snapshot),known=new Map([...fresh.orders,...already].map((o:any)=>[String(o.id),o])),orders:any[]=ids.map(id=>known.get(id)).filter(Boolean);
     if(orders.length!==ids.length)return reply.code(409).send({error:"Список заказов изменился. Обновите страницу."});
     const old=(await db.query<{snapshot:any}>("SELECT snapshot FROM fulfillment_items WHERE store_id=$1 AND supply_id=$2",[s.id,id])).rows.map(o=>o.snapshot);
     const warehouse=supply.warehouse_id||String(old[0]?.warehouseId||"");
     if(s.scope&&orders.some((o:any)=>String(o.warehouseId)!==s.scope))return reply.code(403).send({error:"Доступ выдан только к выбранному складу."});
     if(!warehouse||orders.some((o:any)=>String(o.warehouseId)!==warehouse))return reply.code(400).send({error:"Выберите поставку того же склада."});
-    if(new Set([...old,...orders].map((o:any)=>JSON.stringify([o.cargoType,o.crossBorderType,o.options?.isB2B]))).size!==1)return reply.code(400).send({error:"Заказы имеют несовместимые типы доставки. Создайте отдельную поставку."});
-    await call(s,`/api/marketplace/v3/supplies/${encodeURIComponent(id)}/orders`,"PATCH",{orders:orders.map((o:any)=>o.id)});
-    await db.transaction(async tx=>{
-      for(const o of orders){
-        await tx.query("INSERT INTO fulfillment_items(store_id,id,supply_id,snapshot) VALUES($1,$2,$3,$4) ON CONFLICT(store_id,id) DO UPDATE SET supply_id=$3,snapshot=$4,printed=false,kiz=NULL,decision=NULL,status='Ожидает',label=NULL,sticker_text=NULL,kiz_revision=fulfillment_items.kiz_revision+1",[s.id,String(o.id),id,JSON.stringify(o)]);
-        await tx.query("DELETE FROM orders WHERE store_id=$1 AND id=$2",[s.id,String(o.id)]);
-      }
-    });
+    if(new Set([...old,...orders].map((o:any)=>JSON.stringify([o.cargoType,o.crossBorderType,o.options?.isB2B===true]))).size!==1)return reply.code(400).send({error:"Заказы имеют несовместимые типы доставки. Создайте отдельную поставку."});
+    const target=z.object({done:z.boolean()}).parse(await call(s,`/api/v3/supplies/${encodeURIComponent(id)}`));
+    if(target.done)return reply.code(409).send({error:'Поставка уже передана в доставку.'});
+    const op=randomUUID();
+    await db.query("INSERT INTO fulfillment_add_operations(id,store_id,request_hash,supply_id,orders,state) VALUES($1,$2,'append',$3,$4,'prepared')",[op,s.id,id,JSON.stringify(orders)]);
+    await attach(s,id,orders,true);
+    await db.query("UPDATE fulfillment_add_operations SET state='done' WHERE id=$1",[op]);
     return {id};
   });
-  app.post("/api/stores/:id/supplies/:supply/move",async(req,reply)=>{
+  app.post('/api/stores/:id/supplies/operations/:operation/resume',async(req,reply)=>{
+    const s=await store(req,reply);if(!s)return;
+    const op=(await db.query<any>('SELECT * FROM fulfillment_add_operations WHERE id=$1 AND store_id=$2',[(req.params as any).operation,s.id])).rows[0];
+    if(!op?.supply_id)return reply.code(404).send({error:'Операция не найдена.'});
+    if(!await supplyAllowed(s,op.supply_id,reply))return;
+    if(op.state==='done')return {id:op.supply_id};
+    const target=z.object({done:z.boolean()}).parse(await call(s,`/api/v3/supplies/${encodeURIComponent(op.supply_id)}`));
+    if(target.done)return reply.code(409).send({error:'Поставка уже передана в доставку.'});
+    await attach(s,op.supply_id,op.orders,true);
+    await db.query("UPDATE fulfillment_add_operations SET state='done' WHERE id=$1",[op.id]);return {id:op.supply_id};
+  });
+  app.post("/api/stores/:id/supplies/:supply/move",{bodyLimit:262144},async(req,reply)=>{
     const s=await store(req,reply);if(!s)return;
     const source=(req.params as any).supply;
-    const input=z.object({operationId:z.string().uuid(),orders:z.array(z.string().regex(/^\d+$/)).min(1).max(100).refine(ids=>new Set(ids).size===ids.length),targetSupply:z.string().min(1).optional(),newName:z.string().trim().min(1).max(128).optional()})
+    const input=z.object({operationId:z.string().uuid(),orders:z.array(z.string().regex(/^\d+$/)).min(1).max(10000).refine(ids=>new Set(ids).size===ids.length),targetSupply:z.string().min(1).optional(),newName:z.string().trim().min(1).max(128).optional()})
       .refine(v=>!!v.targetSupply!==!!v.newName).parse(req.body);
     const ids=[...input.orders].sort(),fingerprint=createHash('sha256').update(JSON.stringify({source,ids,target:input.targetSupply||null,name:input.newName||null})).digest('hex');
     const operation=(await db.query<any>("SELECT * FROM fulfillment_transfers WHERE id=$1",[input.operationId])).rows[0];
@@ -341,8 +375,8 @@ export async function registerFulfillment(
       const targetWarehouse=to.warehouse_id||String(old[0]?.snapshot.warehouseId||(!old.length?warehouse:''));
       if(to.closed)return reply.code(409).send({error:"Нельзя перенести заказы в отгруженную поставку."});
       if(targetWarehouse!==warehouse)return reply.code(400).send({error:"Выберите поставку того же склада."});
-      if(new Set([...old.map(i=>i.snapshot),...rows.map(i=>i.snapshot)].map(o=>JSON.stringify([o.cargoType,o.crossBorderType,o.options?.isB2B]))).size!==1)return reply.code(400).send({error:"Заказы имеют несовместимые типы доставки."});
-    }else if(new Set(rows.map(i=>JSON.stringify([i.snapshot.cargoType,i.snapshot.crossBorderType,i.snapshot.options?.isB2B]))).size!==1)return reply.code(400).send({error:"Заказы имеют несовместимые типы доставки."});
+      if(new Set([...old.map(i=>i.snapshot),...rows.map(i=>i.snapshot)].map(o=>JSON.stringify([o.cargoType,o.crossBorderType,o.options?.isB2B===true]))).size!==1)return reply.code(400).send({error:"Заказы имеют несовместимые типы доставки."});
+    }else if(new Set(rows.map(i=>JSON.stringify([i.snapshot.cargoType,i.snapshot.crossBorderType,i.snapshot.options?.isB2B===true]))).size!==1)return reply.code(400).send({error:"Заказы имеют несовместимые типы доставки."});
     const wbSource=z.object({done:z.boolean()}).parse(await call(s,`/api/v3/supplies/${encodeURIComponent(source)}`));
     if(wbSource.done)return reply.code(409).send({error:"Исходная поставка уже отгружена в WB. Обновите данные."});
     if(!operation)await db.query("INSERT INTO fulfillment_transfers(id,store_id,source_id,target_id,request_hash,state,saved) VALUES($1,$2,$3,$4,$5,$6,$7)",[input.operationId,s.id,source,targetId||null,fingerprint,targetId?'prepared':'creating',JSON.stringify(rows)]);
@@ -358,7 +392,7 @@ export async function registerFulfillment(
     // Reconcile an interrupted PATCH before retrying; never create a second target.
     const attached=z.object({orderIds:z.array(z.number().int().nonnegative())}).parse(await call(s,`/api/marketplace/v3/supplies/${encodeURIComponent(targetId)}/order-ids`));
     const present=new Set(attached.orderIds.map(String)),missing=ids.filter(id=>!present.has(id));
-    if(missing.length)await call(s,`/api/marketplace/v3/supplies/${encodeURIComponent(targetId)}/orders`,"PATCH",{orders:missing.map(Number)});
+    if(missing.length)await attachOrderBatches(missing.map(id=>({id:Number(id)})),orders=>call(s,`/api/marketplace/v3/supplies/${encodeURIComponent(targetId)}/orders`,"PATCH",{orders}),async()=>z.object({orderIds:z.array(z.number())}).parse(await call(s,`/api/marketplace/v3/supplies/${encodeURIComponent(targetId)}/order-ids`)).orderIds,async()=>{});
     await db.transaction(async tx=>{
       await tx.query(`INSERT INTO fulfillment_item_history(store_id,order_id,old_supply_id,new_supply_id,previous)
         SELECT store_id,id,supply_id,$4,to_jsonb(i) FROM fulfillment_items i WHERE store_id=$1 AND supply_id=$2 AND id=ANY($3::text[])`,[s.id,source,ids,targetId]);
@@ -472,13 +506,17 @@ export async function registerFulfillment(
       const marking = validateMarking(kiz || "");
       if (!marking.valid)
         return reply.code(400).send({ error: "Отсканируйте КИЗ товара" });
-      await call(s, `/api/v3/orders/${item.id}/meta/sgtin`, "PUT", {
-        sgtins: [marking.code],
+      await db.transaction(async tx=>{
+        const current=(await tx.query<any>(`SELECT i.kiz,i.kiz_revision,i.decision,i.status FROM fulfillment_items i JOIN fulfillment_supplies p ON p.store_id=i.store_id AND p.id=i.supply_id WHERE i.store_id=$1 AND i.id=$2 AND p.closed=false FOR UPDATE OF i`,[s.id,item.id])).rows[0];
+        if(!current)throw Object.assign(Error('Заказ уже передан в доставку.'),{statusCode:409});
+        if(current.kiz===marking.code&&kizAllowsDelivery(current.decision))return;
+        const queued=(await tx.query<any>('SELECT revision FROM fulfillment_kiz_jobs WHERE store_id=$1 AND order_id=$2',[s.id,item.id])).rows[0];
+        if(current.kiz===marking.code&&current.status!=='Ошибка КИЗ'&&queued?.revision===current.kiz_revision)return;
+        const revision=current.kiz_revision+1;
+        await tx.query("UPDATE fulfillment_items SET kiz=$3,kiz_revision=$4,decision=NULL,status='Проверяется' WHERE store_id=$1 AND id=$2",[s.id,item.id,marking.code,revision]);
+        await tx.query(`INSERT INTO fulfillment_kiz_jobs(store_id,order_id,revision,kiz) VALUES($1,$2,$3,$4)
+          ON CONFLICT(store_id,order_id) DO UPDATE SET revision=$3,kiz=$4,state='queued',attempts=0,run_at=0,error=NULL`,[s.id,item.id,revision,marking.code]);
       });
-      await db.query(
-        "UPDATE fulfillment_items SET kiz=$3,kiz_revision=kiz_revision+1,decision=NULL,status='Проверяется' WHERE store_id=$1 AND id=$2",
-        [s.id, item.id, marking.code],
-      );
     } else if (!Array.isArray(item.snapshot.requiredMeta)) {
       return reply.code(409).send({ error: "Требования к маркировке ещё не получены. Обновите данные заказа." });
     } else if (item.snapshot.requiredMeta.length)
@@ -525,11 +563,11 @@ export async function registerFulfillment(
       return reply.code(409).send({ error: "Сначала получите стикер" });
     if (!requiresKiz(saved.snapshot) && !canPrintWithoutMarking(saved.snapshot))
       return reply.code(409).send({ error: "Требования к маркировке не подтверждены. Обновите данные заказа." });
-    const status = requiresKiz(saved.snapshot)
-      ? !saved.kiz ? "Ожидает" : kizAllowsDelivery(saved.decision) ? "Готов" : saved.status === "Ошибка КИЗ" ? "Ошибка КИЗ" : "Проверяется"
-      : "Готов";
-    await db.query("UPDATE fulfillment_items SET printed=true,status=$3 WHERE store_id=$1 AND id=$2",
-      [s.id, (req.params as any).order, status]);
+    // Read the current decision atomically: background upload/check may finish after the SELECT above.
+    await db.query(`UPDATE fulfillment_items SET printed=true,status=CASE WHEN $3::boolean THEN
+      CASE WHEN kiz IS NULL THEN 'Ожидает' WHEN decision IN ('sgtinIntroduced','sgtinSoldB2B','filled') THEN 'Готов'
+      WHEN status='Ошибка КИЗ' THEN 'Ошибка КИЗ' ELSE 'Проверяется' END ELSE 'Готов' END WHERE store_id=$1 AND id=$2`,
+      [s.id, (req.params as any).order, requiresKiz(saved.snapshot)]);
     return { ok: true };
   });
   app.post("/api/stores/:id/supplies/:supply/check", async (req, reply) => {
@@ -545,7 +583,7 @@ export async function registerFulfillment(
     if (!s) return;
     const id = (req.params as any).supply;
     if (!await supplyAllowed(s, id, reply)) return;
-    const saved = (await db.query<any>("SELECT closed,destination,boxes FROM fulfillment_supplies WHERE store_id=$1 AND id=$2", [s.id,id])).rows[0];
+    const saved = (await db.query<any>("SELECT closed,destination,boxes,delivered_order_count FROM fulfillment_supplies WHERE store_id=$1 AND id=$2", [s.id,id])).rows[0];
     if (!saved.closed) return reply.code(409).send({error:"Стикер доступен после передачи поставки в доставку"});
     let stickers = (await db.query<any>("SELECT stickers FROM fulfillment_shipping_labels WHERE store_id=$1 AND supply_id=$2", [s.id,id])).rows[0]?.stickers;
     if (!stickers) {
@@ -571,7 +609,9 @@ export async function registerFulfillment(
         throw Error("WB не вернул PNG-стикер. Повторите печать из списка поставок.");
       await db.query("INSERT INTO fulfillment_shipping_labels(store_id,supply_id,stickers) VALUES($1,$2,$3)",[s.id,id,JSON.stringify(stickers)]);
     }
-    return {stickers, printJob:"supplyo-shipping-" + createHash("sha256").update(s.id + "\0" + id).digest("hex").slice(0,40)};
+    const orderCount=saved.delivered_order_count??(await db.query<{n:number}>("SELECT count(*)::int AS n FROM fulfillment_items WHERE store_id=$1 AND supply_id=$2",[s.id,id])).rows[0].n;
+    const captions=orderCount>0?stickers.map((_:unknown,index:number)=>`${index+1}/${stickers.length} к. ${orderCount} шт.`):[];
+    return {stickers,captions, printJob:"supplyo-shipping-" + createHash("sha256").update(s.id + "\0" + id).digest("hex").slice(0,40)};
   });
   app.post("/api/stores/:id/supplies/:supply/labels-printed", async (req, reply) => {
     const s = await store(req, reply);
@@ -583,11 +623,35 @@ export async function registerFulfillment(
     await db.query("UPDATE fulfillment_supplies SET shipping_printed_at=$3 WHERE store_id=$1 AND id=$2",[s.id,id,new Date().toISOString()]);
     return {ok:true};
   });
+  const shippingQuery = z.object({
+    destination:z.enum(["SC","PVZ"]),
+    city:z.string().trim().min(2).max(100).regex(/^[А-Яа-яЁё0-9 .'-]+$/),
+    shippingDt:z.string().date()
+  });
+  async function shippingPoints(s:any,id:string,q:z.infer<typeof shippingQuery>){
+    const officeType=q.destination==="PVZ"?"pp":"sc";
+    const params=new URLSearchParams({city:q.city,officeType,shippingDt:q.shippingDt});
+    const result:any=await call(s,"/api/marketplace/v3/fbs/supplies/"+encodeURIComponent(id)+"/shipping-points?"+params);
+    const rows=result?.shippingPoints??result?.data?.shippingPoints??result?.data??result;
+    if(!Array.isArray(rows)) throw Error("WB не вернул список пунктов отгрузки.");
+    return rows.filter(p=>p?.available===true && (!p.officeType||p.officeType===officeType)
+      && Number.isSafeInteger(p.id)&&p.id>0&&typeof p.address==="string"&&p.address.trim())
+      .map(p=>({id:p.id as number,address:p.address as string}));
+  }
+  app.post("/api/stores/:id/supplies/:supply/shipping-points",async(req,reply)=>{
+    const s=await store(req,reply);
+    const id=(req.params as any).supply;
+    if(!s||!await supplyAllowed(s,id,reply))return;
+    const q=shippingQuery.safeParse(req.body);
+    if(!q.success)return reply.code(400).send({error:"Укажите город кириллицей и дату отгрузки."});
+    return {points:await shippingPoints(s,id,q.data)};
+  });
   app.post("/api/stores/:id/supplies/:supply/deliver", async (req, reply) => {
     const s = await store(req, reply);
     if (!s) return;
     const id = (req.params as any).supply;
     if (!await supplyAllowed(s,id,reply)) return;
+    if((await db.query("SELECT 1 FROM fulfillment_add_operations WHERE store_id=$1 AND supply_id=$2 AND state='prepared'",[s.id,id])).rows.length)return reply.code(409).send({error:'Сначала завершите передачу всех выбранных заказов в поставку.'});
     const items = (
       await db.query<any>(
         "SELECT status,snapshot,printed,kiz,decision FROM fulfillment_items WHERE store_id=$1 AND supply_id=$2",
@@ -596,12 +660,20 @@ export async function registerFulfillment(
     ).rows;
     if (!items.length || items.some((i) => !readyForDelivery(i)))
       return reply.code(409).send({ error: "Все заказы должны быть готовы" });
-    const input = z.object({destination: z.enum(["SC", "PVZ"]), boxes: z.number().int().min(1).max(1000).optional()}).strict().safeParse(req.body);
+    const input = shippingQuery.extend({shippingPointId:z.number().int().positive(), boxes: z.number().int().min(1).max(1000).optional()}).strict().safeParse(req.body);
     if (!input.success || (input.data.destination === "PVZ" && !input.data.boxes) || (input.data.destination === "SC" && input.data.boxes !== undefined))
-      return reply.code(400).send({error: "Выберите СЦ или ПВЗ. Для ПВЗ укажите целое количество коробов от 1 до 1000."});
+      return reply.code(400).send({error: "Укажите пункт и дату отгрузки. Для ПВЗ укажите целое количество коробов от 1 до 1000."});
     const saved = (await db.query<any>("SELECT closed FROM fulfillment_supplies WHERE store_id=$1 AND id=$2", [s.id, id])).rows[0];
     if (saved.closed) return reply.code(409).send({error: "Поставка уже передана в доставку"});
     const path = `/api/v3/supplies/${encodeURIComponent(id)}`;
+    const {shippingPointId,shippingDt,city,destination}=input.data;
+    const point=(await shippingPoints(s,id,{city,shippingDt,destination})).find(p=>p.id===shippingPointId);
+    if(!point)return reply.code(409).send({error:"Пункт недоступен. Обновите список и выберите другой адрес."});
+    const remote:any=await call(s,path);
+    if(!remote||remote.done!==false||remote.shippingType==="transportCompany"||remote.waybillUuid)
+      return reply.code(409).send({error:"Проверьте статус поставки и транспортную накладную в WB. Параметры не изменены."});
+    if(destination==="PVZ"&&remote.isPickupPointDispatchAllowed===false)
+      return reply.code(409).send({error:"WB не разрешает сдать эту поставку в ПВЗ."});
     // Reconcile WB boxes on every attempt: a timeout must not create duplicates.
     const existing: any = await call(s, path + "/trbx");
     if (!Array.isArray(existing.trbxes)) throw new Error("WB не вернул список коробов. Повторите передачу.");
@@ -616,15 +688,22 @@ export async function registerFulfillment(
       if (!Array.isArray(verified.trbxes) || verified.trbxes.length !== wanted)
         throw new Error("WB не подтвердил количество коробов. Поставка не передана, повторите попытку.");
     }
+    await call(s,"/api/marketplace/v3/fbs/supplies/shipping-method","PATCH",{
+      data:[{supplyId:id,shippingPointId,shippingDt,shippingType:"selfShipping"}]
+    });
+    const checked:any=await call(s,path);
+    if(checked?.shippingPointId!==shippingPointId||checked.shippingDt?.slice(0,10)!==shippingDt||checked.shippingType!=="selfShipping")
+      return reply.code(409).send({error:"WB пока не подтвердил адрес и дату. Обновите список и повторите передачу."});
     await call(
       s,
       `/api/v3/supplies/${encodeURIComponent(id)}/deliver`,
       "PATCH",
     );
     await db.query(
-      "UPDATE fulfillment_supplies SET closed=true,destination=$3,boxes=$4,delivered_at=$5 WHERE store_id=$1 AND id=$2",
-      [s.id, id, input.data.destination, input.data.boxes ?? null, new Date().toISOString()],
+      "UPDATE fulfillment_supplies SET closed=true,destination=$3,boxes=$4,delivered_at=$5,delivered_order_count=$6,shipping_address=$7 WHERE store_id=$1 AND id=$2",
+      [s.id, id, input.data.destination, input.data.boxes ?? null, new Date().toISOString(),items.length,point.address],
     );
     return { ok: true };
   });
+  return kizUploader;
 }

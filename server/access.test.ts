@@ -55,7 +55,7 @@ test("one-time warehouse delegation, paid recipient, isolated reads/mutations an
     const clients=(await get(recipient,"/api/access/incoming")).json().clients;assert.equal(clients.length,1);assert.equal(clients[0].warehouse_name,"Казань");
     const stores=(await get(recipient,"/api/stores")).json().stores;assert.equal(stores.length,1);assert.equal(stores[0].id,id);assert.equal(stores[0].delegated,true);assert.ok(!JSON.stringify(stores).includes("credential"));
     assert.equal((await get(recipient,`/api/stores/${storeId}/warehouses`)).statusCode,404);
-    assert.deepEqual((await get(recipient,`/api/stores/${id}/warehouses`)).json(),{scoped:true,warehouses:[{id:"47",name:"Казань"}]});
+    const scopedWarehouses=(await get(recipient,`/api/stores/${id}/warehouses`)).json();assert.equal(scopedWarehouses.scoped,true);assert.deepEqual(scopedWarehouses.warehouses.map((w:any)=>({id:w.id,name:w.name})),[{id:"47",name:"Казань"}]);assert.equal(scopedWarehouses.warehouses[0].hasInternalStock,false);
     await tick();assert.equal(orderCalls,1,"paid fulfillment syncs the unpaid owner's store");
     assert.equal((await get(owner,"/api/dashboard")).json().warehouses[0].new_orders,1,"new-order count excludes Moscow");
     const scoped=await get(recipient,`/api/stores/${id}/orders?warehouse=49`);assert.equal(scoped.statusCode,200,scoped.body);assert.deepEqual(scoped.json().orders.map((o:any)=>o.id),["101"]);

@@ -27,7 +27,7 @@ export function createKizChecker(db: Database, fetchMeta: (store: any, ids: numb
           const items = (await tx.query<any>(`SELECT i.id,i.kiz,i.kiz_revision,i.decision FROM fulfillment_items i
             JOIN fulfillment_supplies s ON s.store_id=i.store_id AND s.id=i.supply_id
             WHERE i.store_id=$1 AND s.closed=false AND i.kiz IS NOT NULL
-            AND (i.decision IS NULL OR i.decision=ANY($2::text[])) ORDER BY i.id`, [store.id, pending])).rows;
+            AND (i.decision IS NULL OR i.decision=ANY($2::text[])) AND NOT EXISTS(SELECT 1 FROM fulfillment_kiz_jobs j WHERE j.store_id=i.store_id AND j.order_id=i.id AND j.state<>'done') ORDER BY i.id`, [store.id, pending])).rows;
           for (let offset = 0; offset < items.length; offset += 100) {
             const batch = items.slice(offset, offset + 100);
             const data = response.parse(await fetchMeta(store, batch.map(i => Number(i.id))));

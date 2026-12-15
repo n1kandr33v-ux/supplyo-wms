@@ -3,7 +3,7 @@ import { marketplace } from "./wb.ts";
 import {orderSchema,WbError,type WbOrder} from "./wb-model.ts";
 import type { Queries } from "./database.ts";
 
-const supplySchema=z.object({id:z.string().min(1),name:z.string().default(""),done:z.boolean(),createdAt:z.string(),closedAt:z.string().nullable().optional()});
+const supplySchema=z.object({id:z.string().min(1),name:z.string().default(""),done:z.boolean(),createdAt:z.string(),closedAt:z.string().nullable().optional(),cargoType:z.number().int().nullable().optional(),crossBorderType:z.number().int().nullable().optional()});
 const cursorSchema=z.union([z.number().int().nonnegative().transform(String),z.string().regex(/^\d+$/).max(40)]);
 const listSchema=z.object({next:cursorSchema,supplies:z.array(supplySchema)});
 const detailSchema=orderSchema.passthrough();
@@ -16,19 +16,26 @@ export function beginSupplyMutation(id:string){epochs.set(id,supplyEpoch(id)+1);
 export function endSupplyMutation(id:string){epochs.set(id,supplyEpoch(id)+1);busy.delete(id);}
 
 // All network reads finish before the caller opens the publishing transaction.
-export async function readSupplySnapshot(token:string,known:WbOrder[],transport:typeof marketplace=marketplace,now=Date.now()):Promise<SupplySnapshot>{
+export type SupplyReadOptions={signal?:AbortSignal;includeMetadata?:boolean;skipEmptySupplies?:boolean;knownSupplyIds?:ReadonlySet<string>};
+export async function readSupplySnapshot(token:string,known:WbOrder[],transport:typeof marketplace=marketplace,now=Date.now(),options:SupplyReadOptions={}):Promise<SupplySnapshot>{
+ const read:typeof marketplace=(...args)=>{options.signal?.throwIfAborted();return transport(...args);};
  const supplies:SupplySnapshot['supplies']=[],seen=new Set<string>();let next="0";
  for(let page=0;;page++){
   if(page>=1000)throw Error("Слишком много страниц поставок WB");
-  const data=listSchema.parse(await transport(token,`/api/v3/supplies?limit=1000&next=${next}`));
+  const data=listSchema.parse(await read(token,`/api/v3/supplies?limit=1000&next=${next}`));
   for(const s of data.supplies){if(seen.has(s.id))throw Error("WB повторил поставку в списке");seen.add(s.id);supplies.push(s);}
   if(!data.supplies.length||data.next==="0")break;
   if(BigInt(data.next)<=BigInt(next))throw Error("WB не продвинул страницу поставок");next=data.next;
  }
  const members=new Map<string,string[]>(),assigned=new Set<string>();
  for(const s of supplies.filter(s=>!s.done)){
+  // WB assigns these attributes when an order is added. Missing fields are inconclusive.
+  if(options.skipEmptySupplies&&s.cargoType===0&&s.crossBorderType===null&&!options.knownSupplyIds?.has(s.id)){
+   members.set(s.id,[]);
+   continue;
+  }
   let raw:unknown;
-  try{raw=await transport(token,`/api/marketplace/v3/supplies/${encodeURIComponent(s.id)}/order-ids`);}
+  try{raw=await read(token,`/api/marketplace/v3/supplies/${encodeURIComponent(s.id)}/order-ids`);}
   catch(e){if(e instanceof WbError&&e.status===404)throw Error("Поставка изменилась в WB. Повторим синхронизацию.");throw e;}
   const data=z.object({orderIds:z.array(z.number().int().nonnegative())}).parse(raw);
   const ids=[...new Set(data.orderIds.map(String))];
@@ -40,7 +47,7 @@ export async function readSupplySnapshot(token:string,known:WbOrder[],transport:
  const allIds=[...assigned];
  for(let offset=0;offset<allIds.length;offset+=1000){
   const ids=allIds.slice(offset,offset+1000),expected=new Set(ids);
-  const data=z.object({orders:z.array(z.object({id:z.number().int().nonnegative(),supplierStatus:z.string(),wbStatus:z.string()}))}).parse(await transport(token,"/api/v3/orders/status","POST",{orders:ids.map(Number)}));
+  const data=z.object({orders:z.array(z.object({id:z.number().int().nonnegative(),supplierStatus:z.string(),wbStatus:z.string()}))}).parse(await read(token,"/api/v3/orders/status","POST",{orders:ids.map(Number)}));
   const returned=new Set<string>();
   for(const order of data.orders){const id=String(order.id);if(!expected.has(id))continue;returned.add(id);
    if(!['new','confirm','complete','cancel','cancel_carrier'].includes(order.supplierStatus))throw Error("WB вернул неизвестный статус заказа");
@@ -60,7 +67,7 @@ export async function readSupplySnapshot(token:string,known:WbOrder[],transport:
   const to=Math.floor(now/1000)-window*30*86400,from=to-30*86400;next="0";
   for(let page=0;;page++){
    if(page>=1000)throw Error("Слишком много страниц заказов WB");
-   const data=z.object({next:cursorSchema,orders:z.array(detailSchema)}).parse(await transport(token,`/api/v3/orders?limit=1000&next=${next}&dateFrom=${from}&dateTo=${to}`));
+   const data=z.object({next:cursorSchema,orders:z.array(detailSchema)}).parse(await read(token,`/api/v3/orders?limit=1000&next=${next}&dateFrom=${from}&dateTo=${to}`));
    for(const order of data.orders)if(assigned.has(String(order.id)))orders.set(String(order.id),order);
    if(!missing().length||!data.orders.length||data.next==="0")break;
    if(BigInt(data.next)<=BigInt(next))throw Error("WB не продвинул страницу заказов");next=data.next;
@@ -70,10 +77,11 @@ export async function readSupplySnapshot(token:string,known:WbOrder[],transport:
  // Historical orders omit requiredMeta/optionalMeta. Query available metadata in batches.
  // Old imports incorrectly treated every available key as mandatory. A camel-case
  // customsDeclaration with no optional list identifies that legacy inferred shape.
+ if(options.includeMetadata===false)return {supplies,members,orders};
  const withoutMeta=[...orders.values()].filter(o=>!Array.isArray(o.requiredMeta)||(o.wbMetaVersion!==1&&!Array.isArray(o.optionalMeta)&&o.requiredMeta.includes('customsDeclaration')));
  for(let offset=0;offset<withoutMeta.length;offset+=100){
   const batch=withoutMeta.slice(offset,offset+100),ids=new Set(batch.map(o=>String(o.id)));
-  const data=z.object({orders:z.array(z.object({id:z.number().int().nonnegative(),metaDetails:z.array(z.object({key:z.string(),decision:z.string().optional()}))}))}).parse(await transport(token,"/api/marketplace/v3/orders/meta","POST",{orders:batch.map(o=>o.id)}));
+  const data=z.object({orders:z.array(z.object({id:z.number().int().nonnegative(),metaDetails:z.array(z.object({key:z.string(),decision:z.string().optional()}))}))}).parse(await read(token,"/api/marketplace/v3/orders/meta","POST",{orders:batch.map(o=>o.id)}));
   const returned=new Set<string>();for(const entry of data.orders)if(ids.has(String(entry.id))){const o=orders.get(String(entry.id))!;const normalize=(key:string)=>key==='customsDeclaration'?'customs_declaration':key;orders.set(String(entry.id),{...o,wbMetaVersion:1,requiredMeta:[...new Set(entry.metaDetails.filter(m=>m.decision!=='optional').map(m=>normalize(m.key)))],optionalMeta:[...new Set([...(o.optionalMeta||[]),...entry.metaDetails.filter(m=>m.decision==='optional').map(m=>normalize(m.key))])]});returned.add(String(entry.id));}
   if(returned.size!==ids.size)throw Error("WB ещё не вернул требования к маркировке всех заказов");
  }

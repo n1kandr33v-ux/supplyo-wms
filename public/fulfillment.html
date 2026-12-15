@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Фулфилмент для Wildberries и Ozon — услуги склада | supply</title>
+<meta name="description" content="Обсудите приёмку, хранение, упаковку, маркировку и сборку заказов для Wildberries и Ozon. Оставьте Telegram или телефон для расчёта стоимости фулфилмента.">
+<link rel="canonical" href="https://supplyteam.ru/fulfillment">
+<link rel="icon" href="/brand-mark.png">
+<!-- shared styles -->
+<style>
+.ful-hero{padding-block:76px;text-align:center}
+.ful-hero h1{max-width:920px}
+.ful-hero .landing-lead{margin:auto;max-width:650px}
+.quote{border-top:1px solid var(--lp-line)}
+#lead{width:100%;max-width:1120px;margin:32px auto 0;font-size:15px;text-align:left}
+#lead .group{display:flex;flex-direction:column;gap:18px;padding:30px 0}
+#lead .group+.group{border-top:1px solid #333337}
+#lead h3{display:flex;align-items:center;gap:10px;font-size:21px;letter-spacing:-.025em;font-weight:600;line-height:1.35;margin:0 0 2px}
+#lead h3 svg{color:inherit;width:22px;height:22px}
+#lead :is(label,legend){font-size:14px;font-weight:500;line-height:1.45}
+#lead fieldset{min-width:0}
+#lead input[type=text]{display:block;width:100%;margin-top:8px;padding:12px 15px;line-height:1.35;font-size:16px;font-weight:400;background:#222225;border:1px solid #353539;color:white;border-radius:10px}
+#lead input::placeholder{color:#98989f}
+#lead input:focus-visible,.choices input:focus-visible+span{outline:2px solid #898cff;outline-offset:2px}
+.choices{display:flex;gap:8px;margin-top:8px}
+.choices label{cursor:pointer;position:relative;flex:1}
+.choices input{position:absolute;opacity:0;width:1px;height:1px}
+.choices span{display:flex;align-items:center;justify-content:center;gap:9px;min-height:44px;background:#222225;border:1px solid #39393e;border-radius:10px}
+.choices label:hover input:not(:checked)+span{background:#2c2c31}
+.choices input:checked+span{border-color:var(--lp-blue);background:var(--lp-blue);color:#fff}
+.estimate{display:flex;justify-content:space-between;font-size:14px;color:#c5c5ce}
+.estimate output{color:white;font-weight:600}
+#contact{scroll-margin-top:104px}
+#lead .consent{display:flex;gap:10px;align-items:flex-start;color:var(--lp-muted);font-size:13px;font-weight:400}
+.consent input{accent-color:#393cfc;width:17px;height:17px;flex-shrink:0;margin-top:1px}
+#lead a{text-decoration:underline;text-underline-offset:3px}
+#lead button{width:100%;min-height:48px}
+#lead button:disabled{opacity:.65}
+#lead [role=alert]{color:#ffadad;font-size:14px}
+#lead [role=alert]:empty,#lead.sent,#request [hidden]{display:none}
+@media(max-width:600px){
+ #lead{margin-top:22px}
+ #lead .group{padding:22px 0;gap:16px}
+ #lead h3{font-size:19px}
+ .choices{gap:5px}
+ .choices span{font-size:13px;gap:5px}
+}
+
+.ful-flow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:32px}
+.ful-flow article{padding:28px;background:var(--lp-panel);border:1px solid var(--lp-line);border-radius:16px}
+.ful-flow p{margin-top:12px;line-height:1.65;color:var(--lp-muted)}
+@media(max-width:980px){.ful-flow{grid-template-columns:1fr}.ful-hero{padding-block:46px}}
+@media(max-width:700px){.ful-flow article{padding:20px}}
+.ful-services{border-top:1px solid var(--lp-line)}
+.ful-services article span{color:#acafff;font-size:14px}
+.ful-services h3{margin:14px 0 10px}
+@media(max-width:850px){.ful-hero{grid-template-columns:1fr;padding-block:44px;gap:28px}.ful-hero h1{margin-left:0}.ful-hero .landing-lead{font-size:16px}}
+</style></head>
+<body class="dark"><div class="landing dark">
+<header class="landing-nav"><a href="/#welcome"><img src="/brand-logo.png" alt="supply"></a>
+<nav aria-label="Продукты"><a href="/#welcome">WMS</a><a href="/dubl-kiz">Печать КИЗ</a><a href="/fulfillment" aria-current="page">Фулфилмент</a></nav>
+<a class="landing-login" href="/#login">Войти</a>
+<button aria-label="Открыть меню" class="landing-mobile" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 12h16M4 19h16"/></svg></button></header>
+<main>
+<section class="landing-hero ful-hero">
+<div><h1>Фулфилмент для<br>Wildberries и Ozon</h1>
+<p class="landing-lead">Примем товар на склад, проверим, упакуем и подготовим к отгрузке. Подберём услуги под ваш ассортимент и объём заказов.</p></div>
+<div class="landing-hero-actions"><a class="landing-primary" href="#request">Рассчитать стоимость</a><a class="landing-secondary" href="#services">Услуги склада</a></div></section>
+<section class="landing-section quote" id="request">
+<div class="landing-section-intro"><h2>Заявка на расчёт стоимости</h2><p>Можно <a href="#contact" style="text-decoration:underline;text-underline-offset:3px">оставить только контакт</a>. Если знаете параметры партии, укажите их для более точного расчёта.</p></div>
+<form id="lead" method="post">
+<div class="group">
+<h3><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 9l2-6h14l2 6H3zm2 0v12h14V9M9 21v-7h6v7"/></svg>Продажи и отгрузка</h3>
+<fieldset><legend>Площадки</legend><div class="choices">
+<label><input type="checkbox" name="platforms" value="Wildberries"><span>Wildberries</span></label>
+<label><input type="checkbox" name="platforms" value="Ozon"><span>Ozon</span></label>
+</div></fieldset>
+<fieldset><legend>Модель отгрузки</legend><div class="choices">
+<label><input type="checkbox" name="models" value="FBS"><span>FBS</span></label>
+<label><input type="checkbox" name="models" value="FBO / FBW"><span>FBO / FBW</span></label>
+</div></fieldset>
+</div>
+<div class="group">
+<h3><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></svg>Параметры партии</h3>
+
+<label>Категория товара<input type="text" name="category" maxlength="80" placeholder="Например, косметика"></label>
+<label>Габариты единицы, см<input type="text" name="dimensions" maxlength="48" placeholder="Д × Ш × В, например 12 × 6 × 6"></label>
+<label>Единиц в партии<input type="text" name="batch" maxlength="40" placeholder="500"></label>
+<label>Продаж в день, шт.<input type="text" name="daily" maxlength="40" placeholder="15"></label>
+<label>Единиц в коробе 60 × 40 × 40 см<input type="text" name="perBox" maxlength="40" placeholder="70"></label>
+<div class="estimate">Коробов на партию<output id="boxes" aria-live="polite">—</output></div>
+</div>
+<div class="group">
+<h3><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 4v16M7 4v16M10 4v16M15 4v16M17 4v16M21 4v16"/></svg>Упаковка и маркировка</h3>
+<fieldset><legend>Нужна дополнительная упаковка?</legend><div class="choices">
+<label><input type="radio" name="packing" value="Да"><span>Да</span></label><label><input type="radio" name="packing" value="Нет"><span>Нет</span></label><label><input type="radio" name="packing" value="Не знаю"><span>Не знаю</span></label>
+</div></fieldset>
+<fieldset><legend>Есть маркировка «Честный знак»?</legend><div class="choices">
+<label><input type="radio" name="marking" value="Да"><span>Да</span></label><label><input type="radio" name="marking" value="Нет"><span>Нет</span></label><label><input type="radio" name="marking" value="Не знаю"><span>Не знаю</span></label>
+</div></fieldset>
+</div>
+<div class="group">
+<h3><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 4h18v13H9l-6 4zM8 10h8"/></svg>Контакт для связи</h3>
+<label for="contact">Telegram или телефон
+<input type="text" name="contact" id="contact" required maxlength="80" placeholder="@username или +7 900 000-00-00" autocapitalize="off" spellcheck="false"></label>
+<input name="website" hidden tabindex="-1" autocomplete="off">
+<label class="consent"><input name="consent" type="checkbox" required><span>Даю <a href="/legal/contact-consent.html" target="_blank" rel="noopener">согласие на обработку персональных данных</a> для ответа на заявку. Данные заявки будут переданы менеджеру через Telegram.</span></label>
+<p role="alert"></p>
+<button type="submit" class="landing-primary">Оставить заявку</button>
+
+</div>
+</form>
+<div hidden class="landing-section-intro" id="success" tabindex="-1" role="status"><h2>Заявка отправлена</h2><p>Мы свяжемся с вами по указанному контакту, чтобы обсудить условия фулфилмента.</p></div>
+</section>
+<section id="services" class="landing-section ful-services"><div class="landing-section-intro"><h2>Услуги склада</h2></div>
+<div class="landing-features">
+<article><span>01</span><h3>Приёмка и хранение</h3><p>Пересчитаем товар, сверим артикулы и разместим на складе. Будем вести учёт остатков.</p></article>
+<article><span>02</span><h3>Упаковка и маркировка</h3><p>Подберём упаковку под товар, проверим штрихкоды и наклеим этикетки по требованиям площадки.</p></article>
+<article><span>03</span><h3>Сборка и отгрузка</h3><p>Соберём заказы, проверим комплектацию и подготовим поставки к передаче маркетплейсу.</p></article>
+</div></section>
+<section class="landing-section ful-services"><div class="landing-section-intro"><h2>Как будем отгружать товар</h2><p>Выберите одну схему или сочетайте обе для разных товаров.</p></div>
+<div class="ful-flow"><article><h3>FBS · по заказам</h3><p>Товар хранится на нашем складе. Когда поступает заказ, мы подбираем нужный артикул, проверяем маркировку, упаковываем и готовим отправление к передаче маркетплейсу.</p></article>
+<article><h3>FBO / FBW · партиями</h3><p>Готовим партию для склада Ozon или Wildberries. Сверяем количество, маркируем единицы, распределяем их по коробам и готовим поставку к отгрузке.</p></article></div></section>
+<section class="landing-section ful-services"><div class="landing-section-intro"><h2>От чего зависит стоимость</h2><p>Габариты и число коробов помогают оценить объём хранения. Категория товара, упаковка и маркировка определяют объём ручной работы. Для FBS также важно, сколько заказов нужно собирать в день.</p></div>
+<div class="landing-hero-actions"><a class="landing-primary" href="#request">Оставить заявку на расчёт</a></div></section>
+</main></div>
+<footer class="supply-footer" aria-label="Подвал сайта supply"><!-- shared footer --></footer>
+<script>
+document.querySelector('[data-scroll-top]')?.addEventListener('click',event=>{
+ event.preventDefault();
+ window.scrollTo({top:0,behavior:'smooth'});
+});
+const menu=document.querySelector('.landing-mobile');
+menu.onclick=()=>menu.setAttribute('aria-expanded',String(document.querySelector('nav').classList.toggle('is-open')));
+fetch('/api/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(user=>{
+ if(!user?.email)return;
+ const login=document.querySelector('.landing-login');
+ login.href='/#app';
+ login.textContent='В рабочее пространство';
+}).catch(()=>{});
+const form=document.querySelector('#lead'),button=form.querySelector('button'),error=form.querySelector('[role=alert]');
+function boxCountValue(input){
+ const match=/^(\d+)\s*(?:шт\.?)?$/i.exec(input.value.trim());
+ return match?Number(match[1]):0;
+}
+form.addEventListener('input',()=>{
+ const batch=boxCountValue(form.elements.batch),capacity=boxCountValue(form.elements.perBox);
+ document.querySelector('#boxes').textContent=batch&&capacity?Math.ceil(batch/capacity).toLocaleString('ru-RU'):'—';
+});
+form.addEventListener('submit',async event=>{
+ event.preventDefault();
+ if(button.disabled)return;
+ error.textContent='';
+ button.disabled=true;
+ button.textContent='Отправляем…';
+ try{
+  const fields=new FormData(form);
+  const details={};
+  for(const name of ['models','platforms','packing','marking','category','dimensions','batch','daily','perBox']){
+   const values=fields.getAll(name).filter(v=>v.trim());
+   if(values.length)details[name]=['models','platforms'].includes(name)?values:values[0];
+  }
+  const response=await fetch('/api/fulfillment-request',{method:'POST',headers:{'Content-Type':'application/json','X-Supplyo-Client':'web'},body:JSON.stringify({details,contact:form.elements.contact.value.trim(),consent:form.elements.consent.checked,website:form.elements.website.value})});
+  const result=await response.json();
+  if(!response.ok||!result.ok){error.textContent=result.error||'Не удалось отправить заявку. Попробуйте ещё раз.';return;}
+  form.reset();form.classList.add('sent');
+  document.querySelector('#request .landing-section-intro').hidden=true;
+  const success=document.querySelector('#success');success.hidden=false;success.focus();
+ }catch{error.textContent='Проверьте соединение и повторите отправку или напишите нам в Telegram.';}
+ finally{button.disabled=false;button.textContent='Оставить заявку';}
+});
+</script></body></html>

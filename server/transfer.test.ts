@@ -19,7 +19,7 @@ test('move selected orders to existing/new WB supply, keep receipts/notes and re
   throw Error('Unexpected WB request '+path);
  }}});
  const base={origin:'http://127.0.0.1:8095','x-supplyo-client':'web'};
- const user=async(email:string)=>{const r=await app.inject({method:'POST',url:'/api/auth/register',headers:base,payload:{email,password:'Password-12345',name:email,phone:'+79991234567',consent:true}});assert.equal(r.statusCode,200,r.body);const h={...base,cookie:r.headers['set-cookie']!.toString().split(';')[0]};await app.inject({method:'POST',url:'/api/subscription/test-purchase',headers:h,payload:{plan:'solo'}});return h;};
+ const user=async(email:string)=>{const r=await app.inject({method:'POST',url:'/api/auth/register',headers:base,payload:{email,password:'Password-12345',name:email,phone:'+79991234567',consent:true}});assert.equal(r.statusCode,200,r.body);const h={...base,cookie:r.headers['set-cookie']!.toString().split(';')[0]};await app.inject({method:'POST',url:'/api/subscription/test-purchase',headers:h,payload:{plan:'start'}});return h;};
  const post=(headers:any,url:string,payload:any={})=>app.inject({method:'POST',url,headers,payload});
  try{
   const owner=await user('move-owner@example.test'),staff=await user('move-staff@example.test'),other=await user('move-other@example.test');
@@ -34,7 +34,7 @@ test('move selected orders to existing/new WB supply, keep receipts/notes and re
   assert.equal((await move(owner,{...payload,operationId:randomUUID(),targetSupply:'foreign'})).statusCode,400);
   assert.equal((await move(owner,{...payload,operationId:randomUUID(),targetSupply:'source'})).statusCode,400);
   assert.equal((await move(owner,{...payload,operationId:randomUUID(),targetSupply:'closed'})).statusCode,409);
-  assert.equal((await move(owner,{...payload,operationId:randomUUID(),orders:Array.from({length:101},(_,i)=>String(i+1))})).statusCode,400);
+  {const oversized=await move(owner,{...payload,operationId:randomUUID(),orders:Array.from({length:10001},(_,i)=>String(i+1))});assert.equal(oversized.statusCode,400,oversized.body);}
   const code=(await post(owner,'/api/access/codes',{storeId:id,warehouseId:'47'})).json().code;await post(staff,'/api/access/redeem',{code});const stores=await app.inject({url:'/api/stores',headers:staff});const route=stores.json().stores[0].id;
   assert.equal((await post(staff,`/api/stores/${route}/supplies/source/move`,{...payload,operationId:randomUUID(),targetSupply:'foreign'})).statusCode,404);
   const before=(await db.query<any>("SELECT printed,kiz,decision,status,label,sticker_text FROM fulfillment_items WHERE store_id=$1 AND id='1'",[id])).rows[0];
@@ -43,7 +43,7 @@ test('move selected orders to existing/new WB supply, keep receipts/notes and re
   assert.equal((await db.query<any>('SELECT supply_id FROM mobile_pick_notes WHERE id=$1',[note])).rows[0].supply_id,'target');
   assert.equal((await move(owner,payload)).statusCode,200);assert.equal(patches,1,'successful retry is a no-op');assert.equal((await move(owner,{...payload,orders:['2']})).statusCode,409);
   // WB attached the order but its response was lost: retry reuses the target and reads membership.
-  const newTarget={operationId:randomUUID(),orders:['2'],newName:'Новая поставка'};failPatch=true;assert.equal((await move(owner,newTarget)).statusCode,500);assert.equal(creates,1);assert.equal(patches,2);
+  const newTarget={operationId:randomUUID(),orders:['2'],newName:'Новая поставка'};failPatch=true;assert.equal((await move(owner,newTarget)).statusCode,200,'lost PATCH response is reconciled immediately');assert.equal(creates,1);assert.equal(patches,2);
   // The background import may reconcile the transfer before the user retries it.
   const baseline=(await db.query<any>('SELECT id,supply_id,snapshot FROM fulfillment_items WHERE store_id=$1',[id])).rows;
   const plan:any={supplies:Object.keys(remote).map(id=>({id,name:id,done:false,createdAt:new Date().toISOString()})),members:new Map(Object.entries(remote)),orders:new Map(baseline.map(i=>[i.id,i.snapshot]))};

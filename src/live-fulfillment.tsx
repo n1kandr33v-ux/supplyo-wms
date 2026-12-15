@@ -1,3 +1,4 @@
+import { addBoxLabelCaption } from "./lib/wb-box-label";
 import { requiresKiz, canPrintWithoutMarking } from "./lib/order-marking";
 import { compareAddresses } from "./lib/address-sort";
 import { readSession, writeSession } from "./lib/session-state";
@@ -45,6 +46,93 @@ async function sendToPrinter(printJob: string, stickers: {file:string}[], printe
   if (!r.ok || !result.ok) throw Error(result.error || "Агент не подтвердил печать. Проверьте принтер.");
   return !!result.duplicate;
 }
+type Point={id:number;address:string};
+type Shipping={city:string;shippingDt:string;shippingPointId:number};
+function shippingDay(offset=0){
+ const d=new Date();d.setDate(d.getDate()+offset);
+ return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+}
+function readPoints(key:string):{city:string;last?:number;favorite?:number;favoriteCity?:string;stars:number[]}{
+ try{const value=JSON.parse(localStorage.getItem(key)||"null");if(value&&Array.isArray(value.stars))return value;}catch{}
+ return {city:"",stars:[]};
+}
+function ShippingPicker({url,destination,prefKey,onChange,busy}:{url:string;destination:"SC"|"PVZ";prefKey:string;onChange:(v:Shipping|null)=>void;busy:boolean}){
+ const [prefs,setPrefs]=useState(()=>readPoints(prefKey));
+ const [city,setCity]=useState(prefs.favoriteCity||prefs.city),[date,setDate]=useState(shippingDay()),[query,setQuery]=useState("");
+ const [points,setPoints]=useState<Point[]>([]),[selected,select]=useState<number>(),[message,msg]=useState(""),[retry,refresh]=useState(0);
+ function save(next:typeof prefs){
+  setPrefs(next);
+  try{localStorage.setItem(prefKey,JSON.stringify(next));
+   if(next.favorite!==prefs.favorite&&next.favorite)localStorage.setItem("wb-target-"+prefKey.slice("wb-point-".length,-destination.length),destination)}catch{toast.error("Браузер не сохранил настройки пункта")}
+ }
+ function clear(){onChange(null);select(undefined);setPoints([]);setQuery("");}
+ function choose(id:number){select(id);onChange({city:city.trim(),shippingDt:date,shippingPointId:id});setQuery("")}
+ useEffect(()=>{
+  let active=true;
+  if(city.trim().length<2||!date){msg("Укажите город и дату отгрузки.");return;}
+  msg("Проверяем пункты WB…");
+  const timer=setTimeout(()=>void api(url,{city:city.trim(),shippingDt:date,destination}).then(({points:list}:{points:Point[]})=>{
+   if(!active)return;
+   setPoints(list);
+   const id=prefs.favorite??prefs.last;
+   if(id&&list.some(p=>p.id===id)){choose(id);msg("");}
+   else msg(!list.length?"Нет доступных пунктов. Измените город или дату.":id?"Сохранённый пункт недоступен. Выберите другой адрес.":"");
+  }).catch(e=>{if(active)msg(e.message)}),450);
+  return ()=>{active=false;clearTimeout(timer)};
+ },[city,date,retry,url,destination]);
+ const found=points.filter(p=>p.address.toLowerCase().includes(query.trim().toLowerCase())||String(p.id).includes(query.trim()))
+ .sort((a,b)=>Number(b.id===selected)-Number(a.id===selected)||Number(prefs.stars.includes(b.id))-Number(prefs.stars.includes(a.id)));
+ return <fieldset disabled={busy} className="grid min-w-0 gap-3 text-sm">
+  <legend className="mb-2 font-medium">Самостоятельная отгрузка</legend>
+  <div className="flex flex-wrap gap-2">{["Сегодня","Завтра"].map((label,i)=><Button key={label} type="button" variant={date===shippingDay(i)?"default":"outline"} onClick={()=>{if(date!==shippingDay(i)){clear();setDate(shippingDay(i))}}}>{label}</Button>)}
+  <Input aria-label="Дата отгрузки" className="min-w-36 flex-1" type="date" min={shippingDay()} value={date} onChange={e=>{clear();setDate(e.target.value)}}/></div>
+  <label>Город отгрузки<Input placeholder="Например, Казань" value={city} onChange={e=>{clear();setCity(e.target.value)}}/></label>
+  <div className="flex items-center justify-between"><strong>{destination==="PVZ"?"Пункт выдачи":"Сортировочный центр"}</strong>
+  <Button type="button" variant="ghost" onClick={()=>{clear();refresh(n=>n+1)}}>Обновить</Button></div>
+  {message&&<p role="status">{message}</p>}
+  {!!points.length&&<>
+   <Input placeholder="Улица, дом или номер пункта" aria-label="Поиск пункта" value={query} onChange={e=>{setQuery(e.target.value);if(e.target.value){select(undefined);onChange(null)}}}/>
+   <div className="max-h-44 overflow-y-auto">{!found.length&&"Пункт не найден"}
+   {found.slice(0,100).map(p=><div key={p.id} className="flex items-center gap-1">
+    <button type="button" aria-pressed={selected===p.id} className="flex-1 rounded-lg p-2 text-left hover:bg-white/10" style={selected===p.id?{background:"#272df5",color:"white"}:{}} onClick={()=>choose(p.id)}>{p.address} · №{p.id}</button>
+    <Button type="button" variant="ghost" aria-label={"Избранное: "+p.address} aria-pressed={prefs.stars.includes(p.id)} onClick={()=>save({...prefs,city:city.trim(),stars:prefs.stars.includes(p.id)?prefs.stars.filter(id=>id!==p.id):[p.id,...prefs.stars]})}>{prefs.stars.includes(p.id)?"★":"☆"}</Button>
+   </div>)}
+   {found.length>100&&<small>Показаны первые 100 адресов. Уточните улицу.</small>}</div>
+   {selected&&<label className="flex items-center gap-2"><input type="checkbox" checked={prefs.favorite===selected} onChange={e=>save({...prefs,city:city.trim(),favorite:e.target.checked?selected:undefined,favoriteCity:e.target.checked?city.trim():undefined})}/>По умолчанию для этого склада</label>}
+  </>}
+ </fieldset>
+}
+
+export function DefaultPickup({account,store}:{account:string;store:string}){
+ const [open,show]=useState(false),[supplies,list]=useState<{id:string;name:string;warehouse:string}[]>([]),[id,setId]=useState(""),[status,setStatus]=useState("");
+ const base="/stores/"+store;
+ const chosen=supplies.find(s=>s.id===id);
+ const scope=JSON.stringify([account,store,chosen?.warehouse]);
+ async function start(){
+  show(true);list([]);setId("");setStatus("Загружаем поставки…");
+  try{
+   const data=await api(base+"/fulfillment");
+   const rows=data.supplies.filter((s:any)=>!s.closed).map((s:any)=>({id:s.id,name:s.name,warehouse:String(s.warehouse_id||data.items.find((i:any)=>i.supply_id===s.id)?.snapshot.warehouseId||"")})).filter((s:any)=>s.warehouse);
+   list(rows);setId(rows[0]?.id||"");setStatus(rows.length?"":"Для выбора ПВЗ нужна открытая поставка с заказами.");
+  }catch(e){setStatus((e as Error).message)}
+ }
+ return <><Button variant="outline" onClick={()=>void start()}>ПВЗ по умолчанию</Button>
+ <Dialog open={open} onOpenChange={show}><DialogContent className="max-h-[90dvh] overflow-y-auto">
+  <DialogHeader><DialogTitle>ПВЗ по умолчанию</DialogTitle></DialogHeader>
+  {status&&<p role="status">{status}</p>}
+  {chosen&&<>
+   <label>Поставка для проверки доступности
+    <select className="w-full bg-neutral-900 p-2" value={id} onChange={e=>setId(e.target.value)}>
+     {supplies.map(s=><option key={s.id} value={s.id}>{s.name} · склад №{s.warehouse}</option>)}
+    </select>
+   </label>
+   <ShippingPicker key={id} prefKey={"wb-point-"+scope+"PVZ"} url={base+"/supplies/"+encodeURIComponent(id)+"/shipping-points"} destination="PVZ" onChange={()=>{}} busy={false}/>
+   <p className="text-sm">Отметьте «По умолчанию для этого склада». Настройки сохраняются в этом браузере. Поставка останется открытой.</p>
+  </>}
+  <DialogFooter><Button onClick={()=>show(false)}>Закрыть</Button></DialogFooter>
+ </DialogContent></Dialog></>
+}
+
 function scanKeyDown(e: ReactKeyboardEvent<HTMLInputElement>, update: (value:string)=>void) {
   const text = scannerKey(e.nativeEvent);
   if (text === null) return;
@@ -100,7 +188,15 @@ export function Fulfillment({
     [error, setError] = useState(""),
     [confirm, setConfirm] = useState(false),
     [addingToSupply, setAddingToSupply] = useState(false);
+  const [buyerType,setBuyerType]=useState<"regular"|"business">("regular");
+  const businessCount=orders.filter(order=>order.is_b2b===true).length;
+  const buyerOrders=orders.filter(order=>(order.is_b2b===true)===(buyerType==="business"));
+  useEffect(()=>{
+    setSelected(previous=>previous.filter(id=>orders.some(order=>order.id===id&&(order.is_b2b===true)===(buyerType==="business"))));
+  },[orders,buyerType]);
   const [warehouses, setWarehouses] = useState<{id: string; name: string}[]>([]);
+  const [pendingAdditions,setPendingAdditions]=useState<{operation_id:string;supply_id:string;name:string;total:number;completed:number}[]>([]);
+  const [shipping,setShipping]=useState<Shipping|null>(null);
   const [deliveryTarget, setDeliveryTarget] = useState<"SC" | "PVZ">("SC");
   const [boxCount, setBoxCount] = useState("");
   const activeToast = useRef<string | number | undefined>(undefined);
@@ -111,6 +207,8 @@ export function Fulfillment({
   useEffect(()=>{setMoveOrders(previous=>previous.filter(id=>items.some(i=>i.id===id&&i.supply_id===supply)));},[items,supply]);
   useEffect(() => { if (supply) writeSession(supplyKey, supply); }, [supplyKey, supply]);
   const actionRunning = useRef(false);
+  const loadSequence=useRef(0);
+  const [ordersLoading,setOrdersLoading]=useState(true);
   const scanner = useRef<HTMLInputElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
   function focusScanner() {
@@ -166,7 +264,6 @@ export function Fulfillment({
   }, [storeId]);
   const [supplyFrom,setSupplyFrom]=useState(''),[supplyTo,setSupplyTo]=useState('');
   const [page, setPage] = useState(1);
-  const [total, setTotal] = useState(0);
   const base = "/stores/" + storeId;
   useEffect(() => {
     if(mode!=="assembly" || !supply) return;
@@ -177,7 +274,12 @@ export function Fulfillment({
     return()=>{active=false;};
   },[mode,supply,storeId,storeVersion]);
   async function load() {
+    const sequence=++loadSequence.current;
+    if(mode==='orders')setOrdersLoading(true);
+    try{
     const d = await api(base + "/fulfillment");
+    if(sequence!==loadSequence.current)return;
+    setPendingAdditions(d.pendingAdditions||[]);
     setSupplies(d.supplies);
     setItems(d.items);
     setSupply((old) =>
@@ -189,14 +291,16 @@ export function Fulfillment({
       const o = await api(
         base + "/orders?page=" + page + "&search=" + encodeURIComponent(search) + "&warehouse=" + encodeURIComponent(warehouse),
       );
-      setTotal(o.total);
+      if(sequence!==loadSequence.current)return;
       setOrders(
         o.orders.filter((o: any) => !d.items.some((i: Item) => i.id === o.id)),
       );
     }
+    }finally{if(sequence===loadSequence.current)setOrdersLoading(false);}
   }
   useEffect(() => {
     setSelected([]);
+    setBuyerType("regular");
     setSearch("");
     void load().catch((e) => setError(e.message));
   }, [storeId, mode, storeVersion]);
@@ -210,7 +314,7 @@ export function Fulfillment({
     if (mode !== "assembly" || !supply || !canAssemble) return;
     let checking = false, active = true;
     const t = setInterval(() => {
-      if (document.hidden || busy || checking) return;
+      if (document.hidden || busy || pendingScans.current.size || checking) return;
       checking = true;
       void api(base + "/supplies/" + encodeURIComponent(supply) + "/check", {})
         .then(() => { if (active) return load(); })
@@ -219,6 +323,57 @@ export function Fulfillment({
     }, 15000);
     return () => { active = false; clearInterval(t); };
   }, [mode, supply, storeId, busy, canAssemble]);
+  // Reserve the order synchronously, before React closes the KIZ dialog.
+  const pendingScans=useRef(new Map<string,string>());
+  const printTail=useRef(Promise.resolve());
+  const [queued,setQueued]=useState(new Set<string>());
+  const [failures,setFailures]=useState<Record<string,{message:string;code:string}>>({});
+  const refreshTimer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+  const mounted=useRef(true);
+  const activeMode=useRef(mode);
+  activeMode.current=mode;
+  useEffect(()=>{
+    mounted.current=true;
+    return()=>{mounted.current=false;clearTimeout(refreshTimer.current)};
+  },[]);
+  function queueKiz(item:Item,code:string){
+    if(actionRunning.current||pendingScans.current.has(item.id))return;
+    const mark=validateMarking(code);
+    if(!mark.valid||Array.from(pendingScans.current.values()).includes(mark.identity)){
+      setError(!mark.valid?mark.message:"Этот КИЗ уже в очереди. Отсканируйте следующую единицу.");
+      document.querySelector<HTMLInputElement>('input[aria-label="КИЗ"]')?.select();
+      return;
+    }
+    const jobs=pendingScans.current;
+    const guard=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue=true;};
+    window.addEventListener("beforeunload",guard);
+    jobs.set(item.id,mark.identity);
+    setQueued(new Set(jobs.keys()));
+    setFailures(old=>{const next={...old};delete next[item.id];return next});
+    clearTimeout(refreshTimer.current);
+    setTarget(null);setKiz("");setError("");
+    requestAnimationFrame(focusScanner);
+    const printer=localStorage.getItem("supplyo-printer")||"";
+    printTail.current=printTail.current.then(async()=>{
+      try{
+        await print(item,mark.code,printer);
+      }catch(e){
+        const message=(e as Error).message;
+        setFailures(old=>({...old,[item.id]:{message,code:mark.code}}));
+        toast.error("Заказ № "+item.id+" · "+message,{duration:10000});
+      }finally{
+        window.removeEventListener("beforeunload",guard);
+        jobs.delete(item.id);
+        setQueued(new Set(jobs.keys()));
+        if(!jobs.size&&mounted.current){
+          refreshTimer.current=setTimeout(()=>{
+            if(mounted.current&&activeMode.current==="assembly"&&!jobs.size&&!actionRunning.current)
+              void load().catch(e=>toast.error("Не удалось обновить статусы: "+e.message));
+          },350);
+        }
+      }
+    });
+  }
   async function action(fn: () => Promise<void | string>) {
     if (actionRunning.current) return;
     actionRunning.current = true;
@@ -233,12 +388,14 @@ export function Fulfillment({
     } catch (e) {
       setError((e as Error).message);
       toast.error((e as Error).message, { id: notification, duration: 8000 });
+      await load().catch(()=>{});
     } finally {
       actionRunning.current = false;
       setBusy(false);
     }
   }
   async function printAuto(barcode: string) {
+    await printTail.current;
     let submitted = false;
     try {
       toast.loading("Подготавливаем все стикеры товара…", { id: activeToast.current });
@@ -256,30 +413,33 @@ export function Fulfillment({
       throw Error(`${submitted ? "Агент принял пакет, но сохранить результат не удалось." : "Печать пакета не подтверждена."} ${(e as Error).message} Повторите скан того же баркода: подготовленный пакет защищён от повторной отправки в печать.`);
     }
   }
-  async function print(item: Item, code?: string) {
-    const marking = code ? validateMarking(code) : null;
-    if (marking && !marking.valid) throw Error(marking.message);
+  async function print(item: Item, code?: string, printer?:string) {
+    if(!code)await printTail.current;
+    const marking = code!==undefined ? validateMarking(code) : null;
+    if (marking && !marking.valid) {
+      requestAnimationFrame(()=>{const input=document.querySelector<HTMLInputElement>('input[aria-label="КИЗ"]');input?.focus();input?.select();});
+      throw Error(marking.message);
+    }
     const normalized = marking?.valid ? marking.code : undefined;
     const fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalized || ""))), b => b.toString(16).padStart(2,"0")).join("");
     const storageKey = "supplyo-pending-print-" + storeId + "-" + item.id;
     let pending: {fingerprint:string; printJob:string; label:string; printer?:string} | null = null;
     try { pending = JSON.parse(sessionStorage.getItem(storageKey) || "null"); } catch { /* Invalid cache: prepare a new print intent. */ }
-    toast.loading(code ? "Сохраняем КИЗ и подготавливаем стикер…" : "Подготавливаем стикер…", { id: activeToast.current });
+    if(!code)toast.loading("Подготавливаем стикер…", { id: activeToast.current });
     if (!pending || pending.fingerprint !== fingerprint) {
       const d = await api(base + "/items/" + item.id + "/scan", { kiz: normalized });
-      pending = {fingerprint, printJob:d.printJob, label:d.label, printer:localStorage.getItem("supplyo-printer") || ""};
+      pending = {fingerprint, printJob:d.printJob, label:d.label, printer:printer??(localStorage.getItem("supplyo-printer") || "")};
       sessionStorage.setItem(storageKey, JSON.stringify(pending));
     }
-    toast.loading("Отправляем стикер на принтер…", { id: activeToast.current });
+    if(!code)toast.loading("Отправляем стикер на принтер…", { id: activeToast.current });
     const duplicate = await sendToPrinter(pending.printJob,[{file:pending.label}], pending.printer);
     await api(base + "/items/" + item.id + "/printed", {});
     sessionStorage.removeItem(storageKey);
-    setItems(old => old.map(i => i.id === item.id ? {...i, printed:true} : i));
-    setTarget(null);
-    setKiz("");
-    setScan("");
-    const message = duplicate ? "Агент уже передал это задание в очередь принтера." : "Стикер передан в очередь принтера.";
-    return code ? message + " Ожидаем проверку КИЗ в WB." : message;
+    if(mounted.current){
+      if(activeMode.current==="assembly")loadSequence.current++;
+      setItems(old=>old.map(i=>i.id===item.id?{...i,printed:true,status:code?"Проверяется":"Готов"}:i));
+    }
+    return duplicate ? "Агент уже передал это задание в очередь принтера." : "Стикер передан в очередь принтера.";
   }
   async function printShipping(id: string, repeat = false) {
     try {
@@ -289,7 +449,8 @@ export function Fulfillment({
       const storageKey = "supplyo-shipping-job-" + storeId + "-" + id;
       const job = repeat ? "supplyo-shipping-" + crypto.randomUUID() : localStorage.getItem(storageKey) || d.printJob;
       localStorage.setItem(storageKey,job);
-      await sendToPrinter(job,d.stickers);
+      const stickers=await Promise.all(d.stickers.map((sticker:{file:string},index:number)=>d.captions?.[index]?addBoxLabelCaption(sticker,d.captions[index]):sticker));
+      await sendToPrinter(job,stickers);
       await api(path + "/labels-printed",{});
       return d.stickers.length > 1 ? `Стикеры коробов отправлены на принтер: ${d.stickers.length}.` : "Стикер отправлен на принтер.";
     } catch(e) {
@@ -313,6 +474,12 @@ export function Fulfillment({
       items.filter(i => i.supply_id === s.id).every(i => String((i.snapshot as any).warehouseId) === warehouse))
   ));
   const sourceWarehouse=supplies.find(s=>s.id===supply)?.warehouse_id||String(current[0]?.snapshot.warehouseId||'');
+  const prefBase=JSON.stringify([accountKey,storeId,sourceWarehouse]);
+  const prefKey='wb-point-'+prefBase+deliveryTarget;
+  useEffect(()=>{
+    setConfirm(false);setShipping(null);
+    try{if(localStorage.getItem('wb-target-'+prefBase)==='PVZ'){setDeliveryTarget('PVZ');setBoxCount('1')}}catch{}
+  },[prefBase,supply]);
   const moveTargets=supplies.filter(s=>!s.closed&&s.id!==supply&&(s.warehouse_id===sourceWarehouse||(!s.warehouse_id&&(!scoped&&!items.some(i=>i.supply_id===s.id)||items.some(i=>i.supply_id===s.id)&&items.filter(i=>i.supply_id===s.id).every(i=>String(i.snapshot.warehouseId)===sourceWarehouse)))));
   async function transferOrders(){
     const payload={orders:[...moveOrders].sort(),...(moveTarget==='new'?{newName:moveName.trim()}:{targetSupply:moveTarget})};
@@ -324,6 +491,12 @@ export function Fulfillment({
     const result=await api(base+'/supplies/'+encodeURIComponent(supply)+'/move',{...payload,operationId});
     setSupply(result.id);setMoving(false);setMoveOrders([]);
     return `Перенесено заказов: ${result.moved}`;
+  }
+  function createOperation(ids:string[]){
+    const key='supply-create-'+accountKey+'-'+storeId,fingerprint=JSON.stringify([...ids].sort());
+    const saved=readSession<{fingerprint:string;operationId:string;name:string}>(key);
+    if(saved?.fingerprint===fingerprint)return {operationId:saved.operationId,name:saved.name};
+    const next={fingerprint,operationId:crypto.randomUUID(),name:'supply '+new Date().toLocaleString('ru-RU')};writeSession(key,next);return {operationId:next.operationId,name:next.name};
   }
   async function addOrders(id: string) {
     await api(base + "/supplies/" + encodeURIComponent(id) + "/add", {orders:selected});
@@ -345,11 +518,18 @@ export function Fulfillment({
       )}
       {mode === "orders" ? (
         <>
+          <div className="market-toggle buyer-toggle" role="group" aria-label="Тип покупателя">
+            {([["regular","Физлица",orders.length-businessCount],["business","Юрлица",businessCount]] as const).map(([type,label,count])=>(
+              <button key={type} type="button" aria-pressed={buyerType===type} disabled={busy} onClick={()=>{
+                if(type!==buyerType){setBuyerType(type);setSelected([]);setError("");}
+              }}>{label} ({count})</button>
+            ))}
+          </div>
           <div className="fulfillment-toolbar">
             {scoped?<span className="order-warehouse-picker">Склад: {warehouses[0]?.name || "Загружаем…"}</span>:<label className="order-warehouse-picker">Город / склад
               <select aria-label="Город / склад" value={warehouse} onChange={e => {
                 setWarehouse(e.target.value); localStorage.setItem("supplyo-warehouse-" + storeId, e.target.value);
-                setPage(1); setSelected([]); setOrders([]);
+                loadSequence.current++;setOrdersLoading(true);setPage(1); setSelected([]); setOrders([]);
               }}>
                 {!warehouses.length && <option value="">Загрузка складов…</option>}
                 {warehouses.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
@@ -359,11 +539,11 @@ export function Fulfillment({
               aria-label="Поиск заказов"
               placeholder="Номер заказа, артикул или баркод"
               value={search}
-              onChange={(e) => { setSearch(e.target.value); setPage(1); setSelected([]); }}
+              onChange={(e) => { loadSequence.current++;setOrdersLoading(true);setOrders([]);setSearch(e.target.value); setPage(1); setSelected([]); }}
             />
             <Button
               variant="secondary"
-              disabled={!canSupply || busy || !selected.length || !openSupplies.length}
+              disabled={!canSupply || busy || ordersLoading || !selected.length || !openSupplies.length}
               onClick={() => openSupplies.length === 1
                 ? void action(() => addOrders(openSupplies[0].id))
                 : setAddingToSupply(true)}
@@ -371,12 +551,12 @@ export function Fulfillment({
               Добавить в поставку
             </Button>
             <Button
-              disabled={!canSupply || busy || !selected.length}
+              disabled={!canSupply || busy || ordersLoading || !selected.length}
               onClick={() =>
                 void action(async () => {
                   const d = await api(base + "/supplies/create", {
                     orders: selected,
-                    name: "supply " + new Date().toLocaleString("ru-RU"),
+                    ...createOperation(selected),
                   });
                   setSupply(d.id);
                   setSelected([]);
@@ -387,6 +567,7 @@ export function Fulfillment({
               Создать поставку ({selected.length})
             </Button>
           </div>
+          {pendingAdditions.length>0&&<div className="fulfillment-toolbar">{pendingAdditions.map(op=><Button key={op.operation_id} variant="secondary" disabled={busy||!canSupply} onClick={()=>void action(async()=>{const result=await api(base+'/supplies/operations/'+op.operation_id+'/resume',{});setSupply(result.id);setSelected([]);onMode('assembly');})}>Продолжить передачу: {op.completed} из {op.total}</Button>)}</div>}
           <div className="live-table-scroll">
             <table>
               <thead>
@@ -395,12 +576,13 @@ export function Fulfillment({
                     <input
                       type="checkbox"
                       aria-label="Выбрать все"
+                      disabled={busy||ordersLoading||!buyerOrders.length}
                       checked={
-                        !!orders.length && selected.length === orders.length
+                        !!buyerOrders.length && buyerOrders.every(o=>selected.includes(o.id))
                       }
                       onChange={(e) =>
                         setSelected(
-                          e.target.checked ? orders.map((o) => o.id) : [],
+                          e.target.checked ? buyerOrders.map((o) => o.id) : [],
                         )
                       }
                     />
@@ -413,13 +595,14 @@ export function Fulfillment({
                 </tr>
               </thead>
               <tbody>
-                {orders.map((o) => (
+                {buyerOrders.map((o) => (
                   <tr key={o.id}>
                     <td>
                       <input
                         type="checkbox"
                         checked={selected.includes(o.id)}
                         aria-label={"Выбрать заказ " + o.id}
+                        disabled={busy||ordersLoading||!canSupply}
                         onChange={(e) =>
                           setSelected(
                             e.target.checked
@@ -429,22 +612,21 @@ export function Fulfillment({
                         }
                       />
                     </td>
-                    <td>{o.id}</td>
+                    <td>{o.id}{o.is_b2b===true&&<span className="wb-business-badge">Юрлицо</span>}</td>
                     <td>{o.article}</td>
                     <td>{o.skus.join(", ")}</td>
                     <td>{warehouses.find(w => w.id === o.warehouse_id)?.name || o.warehouse_id}</td>
                     <td>{new Date(o.created_at).toLocaleString("ru-RU")}</td>
                   </tr>
                 ))}
-                {!orders.length && (
+                {!buyerOrders.length && (
                   <tr>
-                    <td colSpan={6}>Новых заказов нет</td>
+                    <td colSpan={6}>{ordersLoading?"Загружаем заказы…":buyerType==="business"?"Новых заказов от юрлиц нет":"Новых заказов от физлиц нет"}</td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
-          {total > 50 && <div className="fulfillment-toolbar"><Button variant="secondary" disabled={page === 1} onClick={() => {setPage(page-1);setSelected([]);}}>Назад</Button><span>Страница {page} из {Math.ceil(total/50)}</span><Button variant="secondary" disabled={page*50 >= total} onClick={() => {setPage(page+1);setSelected([]);}}>Далее</Button></div>}
         </>
       ) : mode === "supplies" ? (
         <>
@@ -458,7 +640,7 @@ export function Fulfillment({
           const name=s.warehouse_name||warehouses.find(w=>w.id===warehouseId)?.name||(warehouseId?'Склад WB № '+warehouseId:'—');
           const open=()=>{setSupply(s.id);onMode('assembly');};
           return <tr key={s.id}><td>{s.closed?<><strong>{s.name||s.id}</strong><small>{s.id}</small></>:<button className="live-supply-link" onClick={open}><strong>{s.name||s.id}</strong><small>{s.id}</small></button>}</td>
-            <td>{name}</td><td>{supplyDate(s.created)}</td><td>{supplyDate(s.delivered_at)}</td><td>{rows.length-withKiz}</td><td>{withKiz}</td><td>{s.boxes??'—'}</td><td>{s.destination==='PVZ'?'ПВЗ':s.destination==='SC'?'СЦ':'—'}</td>
+            <td>{name}</td><td>{supplyDate(s.created)}</td><td>{supplyDate(s.delivered_at)}</td><td>{rows.length-withKiz}</td><td>{withKiz}</td><td>{s.boxes??'—'}</td><td>{s.destination==='PVZ'?'ПВЗ':s.destination==='SC'?'СЦ':'—'}{s.shipping_address&&<div>{s.shipping_address}</div>}</td>
             <td>{s.closed?'Отгружена':<button className="live-supply-link" onClick={open}>На сборке</button>}</td>
             <td>{s.closed&&<Button variant="secondary" disabled={busy||!canSupply} onClick={()=>s.shipping_printed_at?setReprintSupply(s):void action(()=>printShipping(s.id))}><Printer size={16} aria-hidden="true"/>{busy?'Печатаем…':s.shipping_printed_at?'Повторить печать':'Печать стикера'}</Button>}</td></tr>;
         })}{!visibleSupplies.length&&<tr><td colSpan={10}>{supplies.length?'Нет поставок за выбранный период':'Поставок пока нет'}</td></tr>}</tbody></table></div>
@@ -475,7 +657,7 @@ export function Fulfillment({
           <div className="fulfillment-toolbar">
             <select
               aria-label="Поставка"
-              disabled={busy}
+              disabled={busy||queued.size>0}
               value={supply}
               onChange={(e) => setSupply(e.target.value)}
             >
@@ -487,7 +669,7 @@ export function Fulfillment({
                   </option>
                 ))}
             </select>
-            {canSupply&&<Button variant="secondary" disabled={busy||!moveOrders.length} onClick={()=>{setError('');setMoveTarget(moveTargets[0]?.id||'new');setMoveName('supply '+new Date().toLocaleString('ru-RU'));setMoving(true);}}>Перенести заказы ({moveOrders.length})</Button>}
+            {canSupply&&<Button variant="secondary" disabled={busy||queued.size>0||!moveOrders.length} onClick={()=>{setError('');setMoveTarget(moveTargets[0]?.id||'new');setMoveName('supply '+new Date().toLocaleString('ru-RU'));setMoving(true);}}>Перенести заказы ({moveOrders.length})</Button>}
           </div>
           <form
             onSubmit={(e) => {
@@ -504,11 +686,11 @@ export function Fulfillment({
               }
               const item = current.find(
                 (i) =>
-                  i.snapshot.skus.includes(barcode) && !i.printed && i.status !== "Готов",
+                  i.snapshot.skus.includes(barcode) && !i.printed && !pendingScans.current.has(i.id) && !failures[i.id] && i.status !== "Готов",
               );
               if (!item) {
                 const message = current.some(i => i.snapshot.skus.includes(barcode))
-                  ? "Для всех заказов с этим баркодом печать уже подтверждена. Для повторной печати или исправления КИЗ выберите нужный заказ в таблице."
+                  ? "Нет свободных заказов с этим баркодом. Проверьте очередь и статусы. Для повторной печати или исправления КИЗ выберите нужный заказ в таблице."
                   : "Нет такого баркода среди заказов выбранной поставки";
                 toast.error(message);
                 setError(message);
@@ -545,6 +727,11 @@ export function Fulfillment({
               onChange={(e) => setScan(normalizeScannerText(e.target.value))}
             />
           </form>
+          {queued.size>0&&<div role="status" className="text-sm mt-2">В очереди печати · {queued.size}</div>}
+          {current.filter(i=>failures[i.id]).map(i=><div key={i.id} role="alert" className="live-error">
+            Заказ № {i.id} · {failures[i.id].message}{" "}
+            <Button variant="secondary" disabled={busy||!canAssemble} onClick={()=>queueKiz(i,failures[i.id].code)}>Повторить</Button>
+          </div>)}
           <div className="fulfillment-toolbar">
             <Input
               aria-label="Поиск в поставке"
@@ -554,7 +741,7 @@ export function Fulfillment({
               onChange={(e) => { setSearch(e.target.value); setPage(1); setSelected([]); }}
             />
             <span>
-              Собрано {current.filter((i) => i.status === "Готов").length} из{" "}
+              Собрано {current.filter((i) => i.status === "Готов"&&!queued.has(i.id)).length} из{" "}
               {current.length}
             </span>
           </div>
@@ -585,7 +772,7 @@ export function Fulfillment({
               <tbody>
                 {shown.map((i) => (
                   <tr key={i.id}>
-                    <td><span className="live-assembly-choice">{canSupply&&<input type="checkbox" aria-label={'Перенести заказ '+i.id} disabled={busy||moveOrders.length>=100&&!moveOrders.includes(i.id)} checked={moveOrders.includes(i.id)} onChange={e=>setMoveOrders(old=>e.target.checked?[...old,i.id]:old.filter(id=>id!==i.id))}/>}<AssemblyStatus status={i.status}/></span></td>
+                    <td><span className="live-assembly-choice">{canSupply&&<input type="checkbox" aria-label={'Перенести заказ '+i.id} disabled={busy||moveOrders.length>=100&&!moveOrders.includes(i.id)} checked={moveOrders.includes(i.id)} onChange={e=>setMoveOrders(old=>e.target.checked?[...old,i.id]:old.filter(id=>id!==i.id))}/>}<AssemblyStatus status={queued.has(i.id)?"В очереди":failures[i.id]?"Ошибка печати":i.status}/></span></td>
                     <td>{i.id}</td>
                     <td>{i.snapshot.article}</td>
                     <td className="live-placement">{i.address || "—"}</td>
@@ -596,9 +783,9 @@ export function Fulfillment({
                       {requiresKiz(i.snapshot) && (
                         <Button
                           variant="secondary"
-                          disabled={busy || !canAssemble}
+                          disabled={busy || queued.has(i.id) || !canAssemble}
                           onClick={() => {
-                            setTarget(i);
+                            setError("");setTarget(i);
                             setKiz("");
                           }}
                         >
@@ -607,10 +794,10 @@ export function Fulfillment({
                       )}{" "}
                       <Button
                         variant="secondary"
-                        disabled={busy || !canAssemble}
+                        disabled={busy || queued.has(i.id) || !canAssemble}
                         onClick={() =>
                           requiresKiz(i.snapshot)
-                            ? (setTarget(i), setKiz(""))
+                            ? (setError(""),setTarget(i), setKiz(""))
                             : void action(() => print(i))
                         }
                       >
@@ -627,12 +814,12 @@ export function Fulfillment({
               </tbody>
             </table>
           </div>
-          {current.length > 0 && current.every((i) => i.status === "Готов") && (
+          {!queued.size && current.length > 0 && current.every((i) => i.status === "Готов") && (
             <footer className="live-delivery-footer">
               <div className="live-delivery-settings">
                 <div className="live-delivery-options" role="group" aria-label="Способ передачи">
                   <Button variant="ghost" aria-pressed={deliveryTarget === "SC"} disabled={busy || !canSupply} onClick={() => setDeliveryTarget("SC")}>В СЦ</Button>
-                  <Button variant="ghost" aria-pressed={deliveryTarget === "PVZ"} disabled={busy || !canSupply} onClick={() => setDeliveryTarget("PVZ")}>В ПВЗ</Button>
+                  <Button variant="ghost" aria-pressed={deliveryTarget === "PVZ"} disabled={busy || !canSupply} onClick={() => {setDeliveryTarget("PVZ");if(!boxCount)setBoxCount("1")}}>В ПВЗ</Button>
                 </div>
                 <div className="live-delivery-box-slot">
                   {deliveryTarget === "PVZ" && <div className="live-delivery-boxes">
@@ -641,7 +828,7 @@ export function Fulfillment({
                   </div>}
                 </div>
               </div>
-              <Button disabled={busy || !canSupply || (deliveryTarget === "PVZ" && !validBoxes)} onClick={() => setConfirm(true)}>
+              <Button disabled={busy || !canSupply || (deliveryTarget === "PVZ" && !validBoxes)} onClick={() => {setShipping(null);setConfirm(true)}}>
                 <Truck size={16} aria-hidden="true"/>Передать в доставку
               </Button>
             </footer>
@@ -660,7 +847,7 @@ export function Fulfillment({
           {moveTarget==='new'&&<><label htmlFor="move-name">Название новой поставки</label><Input id="move-name" maxLength={128} value={moveName} disabled={busy} onChange={e=>setMoveName(e.target.value)}/></>}
           <p className="text-sm text-muted-foreground">КИЗ, отметки печати и заметки выбранных заказов сохранятся.</p>
           {error&&<p role="alert" className="live-error">{error}</p>}
-          <DialogFooter><Button variant="outline" disabled={busy} onClick={()=>setMoving(false)}>Отмена</Button><Button disabled={busy||!moveOrders.length||!moveTarget||moveTarget==='new'&&!moveName.trim()} onClick={()=>void action(transferOrders)}>{busy?'Переносим…':'Перенести'}</Button></DialogFooter>
+          <DialogFooter><Button variant="outline" disabled={busy} onClick={()=>setMoving(false)}>Отмена</Button><Button disabled={busy||queued.size>0||!moveOrders.length||!moveTarget||moveTarget==='new'&&!moveName.trim()} onClick={()=>void action(transferOrders)}>{busy?'Переносим…':'Перенести'}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
       <Dialog open={addingToSupply} onOpenChange={setAddingToSupply}>
@@ -688,7 +875,7 @@ export function Fulfillment({
             onSubmit={(e) => {
               e.preventDefault();
               if(!canAssemble)return;
-              if (target) void action(() => print(target, kiz));
+              if (target) queueKiz(target,kiz);
             }}
           >
             <Input
@@ -702,14 +889,14 @@ export function Fulfillment({
             {error && <p role="alert">{error}</p>}
             <DialogFooter>
               <Button disabled={busy || !kiz} type="submit">
-                {busy ? "Отправляем и печатаем…" : "Сохранить и напечатать"}
+                {busy ? "Печатаем…" : "Сохранить и напечатать"}
               </Button>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
       <Dialog open={confirm} onOpenChange={setConfirm}>
-        <DialogContent>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Передать поставку в доставку?</DialogTitle>
           </DialogHeader>
@@ -717,14 +904,14 @@ export function Fulfillment({
             Поставка {supply}. Заказов: {current.length}.
           </p>
           <p>Куда передаём: <strong>{deliveryTarget === "PVZ" ? "ПВЗ" : "СЦ"}</strong>{deliveryTarget === "PVZ" && <> · Коробов: <strong>{boxCount}</strong></>}.</p>
-          <p>Поставка будет передана в доставку в Wildberries.</p>
+          {confirm&&<ShippingPicker key={prefKey+supply} url={base+"/supplies/"+encodeURIComponent(supply)+"/shipping-points"} destination={deliveryTarget} prefKey={prefKey} onChange={setShipping} busy={busy}/>}
           {error && <p role="alert" className="live-error">{error}</p>}
           <DialogFooter>
             <Button variant="secondary" onClick={() => setConfirm(false)}>
               Отменить
             </Button>
             <Button
-              disabled={busy || !canSupply || (deliveryTarget === "PVZ" && !validBoxes)}
+              disabled={!shipping || busy || !canSupply || (deliveryTarget === "PVZ" && !validBoxes)}
               onClick={() =>
                 void action(async () => {
                   await api(
@@ -732,8 +919,12 @@ export function Fulfillment({
                       "/supplies/" +
                       encodeURIComponent(supply) +
                       "/deliver",
-                    {destination: deliveryTarget, ...(deliveryTarget === "PVZ" ? {boxes: Number(boxCount)} : {})},
+                    {...shipping,destination: deliveryTarget, ...(deliveryTarget === "PVZ" ? {boxes: Number(boxCount)} : {})},
                   );
+                  if(shipping)try{
+                    localStorage.setItem(prefKey,JSON.stringify({...readPoints(prefKey),city:shipping.city,last:shipping.shippingPointId}));
+                    localStorage.setItem('wb-target-'+prefBase,deliveryTarget);
+                  }catch{toast.error("Не удалось запомнить адрес")}
                   setConfirm(false);
                   onMode("supplies");
                   await load();

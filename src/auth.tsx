@@ -10,10 +10,12 @@ export function Auth({
   register = false,
   live = false,
   onAuthenticated,
+  returnHash = "#app",
 }: {
   register?: boolean;
   live?: boolean;
   onAuthenticated?: () => Promise<void>;
+  returnHash?: string;
 }) {
   const [challenge,setChallenge]=useState<{id?:string;retryAfter?:number;request:Record<string,unknown>}|null>(null);
   const [existing,setExisting]=useState(false);
@@ -61,7 +63,7 @@ export function Auth({
         if(register){const request={email:email.trim(),password,name:formatFullName(name.trim()),phone,consent,purpose:'register'};const data=await authRequest('code/request',request);setChallenge({id:data.id,retryAfter:data.retryAfter,request});return;}
         await authRequest('login',{email:email.trim(),password});
         await onAuthenticated?.();
-        window.location.hash = "app";
+        window.location.hash = returnHash;
       } catch (e) {
         setError((e as Error).message || "Нет связи с сервером");
         setExisting(e instanceof AuthError&&e.status===409);
@@ -103,7 +105,7 @@ export function Auth({
           <div className="auth-story-line" />
           <small>От первого скана до передачи в доставку.</small>
         </section>
-        {challenge?<AuthCode request={challenge.request} initial={challenge.id?{id:challenge.id,retryAfter:challenge.retryAfter}:undefined} onBack={()=>setChallenge(null)} onDone={async()=>{await onAuthenticated?.();window.location.hash='app'}}/>:<section className="auth-panel">
+        {challenge?<AuthCode request={challenge.request} initial={challenge.id?{id:challenge.id,retryAfter:challenge.retryAfter}:undefined} onBack={()=>setChallenge(null)} onDone={async()=>{await onAuthenticated?.();window.location.hash=returnHash}}/>:<section className="auth-panel">
           <div className="auth-switch">
             <a className={!register ? "selected" : ""} href="#login">
               Вход

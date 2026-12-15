@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -17,10 +17,10 @@ using System.Windows.Forms;
 [assembly:AssemblyTitle("supply Print Agent")]
 [assembly:AssemblyProduct("supply Print Agent")]
 [assembly:AssemblyVersion("1.0.0.0")]
-[assembly:AssemblyFileVersion("1.1.0.0")]
+[assembly:AssemblyFileVersion("1.1.1.0")]
 namespace SupplyPrint {
  static class Program {
-  public const string Version="2026.11.12-ozon-media";
+  public const string Version="2026.11.24-supplyteam";
   public static string Option(string[] args,string key,string fallback){for(int i=0;i<args.Length-1;i++)if(args[i]==key)return args[i+1];return fallback;}
   [STAThread] static int Main(string[] args){
    Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
@@ -41,7 +41,7 @@ namespace SupplyPrint {
   readonly object lifecycle=new object(),printGate=new object();
   readonly string root,stopFile,deviceId;readonly int port;readonly Control dispatch=new Control();
   readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
-  readonly HashSet<string> origins=new HashSet<string>(StringComparer.OrdinalIgnoreCase){"https://77-87-212-236.sslip.io","http://127.0.0.1:8093","http://127.0.0.1:8095","http://localhost:8093","http://localhost:8095","http://127.0.0.1:3040","http://localhost:3040"};
+  readonly HashSet<string> origins=new HashSet<string>(StringComparer.OrdinalIgnoreCase){"https://supplyteam.ru","https://77-87-212-236.sslip.io","http://127.0.0.1:8093","http://127.0.0.1:8095","http://localhost:8093","http://localhost:8095","http://127.0.0.1:3040","http://localhost:3040"};
   NotifyIcon icon;ToolStripMenuItem status;string printer="";int active;bool stopping;
   public AgentContext(int port,string root,bool tray,string stopFile){
    this.port=port;this.root=Path.GetFullPath(root);this.stopFile=stopFile;Directory.CreateDirectory(this.root);var handle=dispatch.Handle;
@@ -50,7 +50,7 @@ namespace SupplyPrint {
    if(File.Exists(config)){try{var data=json.Deserialize<Dictionary<string,object>>(File.ReadAllText(config,Encoding.UTF8));if(data.ContainsKey("printer"))printer=Convert.ToString(data["printer"]);}catch{}}
    if(String.IsNullOrEmpty(printer))printer=new PrinterSettings().PrinterName;
    listener.Prefixes.Add("http://127.0.0.1:"+port+"/");listener.Start();
-   if(tray){var menu=new ContextMenuStrip();status=new ToolStripMenuItem("Агент готов к печати"){Enabled=false};menu.Items.Add(status);menu.Items.Add("Открыть supply",null,(s,e)=>Process.Start("https://77-87-212-236.sslip.io/#app"));menu.Items.Add("Открыть журнал",null,(s,e)=>Process.Start("notepad.exe","\""+Path.Combine(this.root,"agent.log")+"\""));menu.Items.Add(new ToolStripSeparator());menu.Items.Add("Выход",null,(s,e)=>Stop());icon=new NotifyIcon{Text="supply — агент готов",Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath),Visible=true,ContextMenuStrip=menu,BalloonTipTitle="Печать supply готова",BalloonTipText="Вернитесь на сайт и выберите принтер."};icon.ShowBalloonTip(3500);}
+   if(tray){var menu=new ContextMenuStrip();status=new ToolStripMenuItem("Агент готов к печати"){Enabled=false};menu.Items.Add(status);menu.Items.Add("Открыть supply",null,(s,e)=>Process.Start("https://supplyteam.ru/#app"));menu.Items.Add("Открыть журнал",null,(s,e)=>Process.Start("notepad.exe","\""+Path.Combine(this.root,"agent.log")+"\""));menu.Items.Add(new ToolStripSeparator());menu.Items.Add("Выход",null,(s,e)=>Stop());icon=new NotifyIcon{Text="supply — агент готов",Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath),Visible=true,ContextMenuStrip=menu,BalloonTipTitle="Печать supply готова",BalloonTipText="Вернитесь на сайт и выберите принтер."};icon.ShowBalloonTip(3500);}
    Log("Started version="+Program.Version+" port="+port);
    new Thread(Accept){IsBackground=true,Name="supply print listener"}.Start();
    timer.Interval=250;timer.Tick+=(s,e)=>{if(!String.IsNullOrEmpty(stopFile)&&File.Exists(stopFile))Stop();};timer.Start();

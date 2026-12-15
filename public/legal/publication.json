@@ -5,7 +5,7 @@
     "version": "2026-11-24",
     "published": "2026-11-24",
     "source_sha256": "72c0b3dff6cfa5e42ad3bf8c89d601b1e303f1146712a01d7eb51fd757b75f56",
-    "html_sha256": "c443468692ae99ab2138915247ce91c953cb31c8929c93208c8bf591f9b12a6b"
+    "html_sha256": "7c3ffa6d7d3c8dc87e7ab7d178865d4526a17abe73f5299cab49c691689dca54"
   },
   {
     "slug": "offer",
@@ -13,7 +13,7 @@
     "version": "2026-11-24",
     "published": "2026-11-24",
     "source_sha256": "9fa9c00bcdb7460e7e8ef90d5f6b15e48ddbd69469cabde6194e02b9f2545456",
-    "html_sha256": "1932a2f44c68d9b994ccf3acb5c2450040e434edfff6f554f4bce3f60548a320"
+    "html_sha256": "13c6979957d96d17b420567ac8c5a246104f01a847ce696feaa053d785f42f7d"
   },
   {
     "slug": "privacy",
@@ -21,7 +21,7 @@
     "version": "2026-11-24",
     "published": "2026-11-24",
     "source_sha256": "6061d5955ea0a7c6ab8a7e45be71a6b8dd7d9b0fb3194411bb1a0e5bd441efb0",
-    "html_sha256": "39aea16e137d9f0993e49d4c9d1f08ed79d9ae88ca58ec06cba1fa9f46cd23a8"
+    "html_sha256": "623dd4da4442f03903dacf4bfcd02795e1daa39086e692fd9e6179f7a96d0d87"
   },
   {
     "slug": "contact-consent",
@@ -29,7 +29,7 @@
     "version": "2026-11-24",
     "published": "2026-11-24",
     "source_sha256": "dceed14532bcd2fcf51feaa5d8fc030c57a8483ddfffc4eb8c127da9e9fd2b05",
-    "html_sha256": "cd80e84425e715c6361cb5fd6ff0ef477fadd4f502cd4d0d1d71bf3d616da232"
+    "html_sha256": "1506a05115cb62432458e87954d491aac42174a829ddcefcf1defab7254e4367"
   },
   {
     "slug": "data-processing",
@@ -37,7 +37,7 @@
     "version": "2026-11-24",
     "published": "2026-11-24",
     "source_sha256": "60bc0955b3c6bf1834279911f165f73e12106aec67e678ca91a1aed196b9ca0d",
-    "html_sha256": "151fe2aa5bec0bc24a9d3215f9037c276c05f1daf1796d355088975c3fae1ec3"
+    "html_sha256": "3fcb6a7ae1d9f6b644bb1ea80d4b6ecae92daeffeb481cde9149c0fd4f5aa12d"
   },
   {
     "slug": "cookies",
@@ -45,7 +45,7 @@
     "version": "2026-11-24",
     "published": "2026-11-24",
     "source_sha256": "16ebbb120f39fd4057397ea40cf5c249777665d3b925e99bf7f521dc4e4fb6e1",
-    "html_sha256": "2778b2d7af31ae9c18713ad5f711a865f028f0b1d3d2ccef9855d70f0262302d"
+    "html_sha256": "08bc6348902649d290a28a61341ae4cb89ffe1687e498dfba60cf43dd4872ad7"
   },
   {
     "slug": "payments",
@@ -53,7 +53,7 @@
     "version": "2026-11-24",
     "published": "2026-11-24",
     "source_sha256": "719fc5e86aebfcc5ac368966c5009ec03a35a6fca154863a0c87cce6d13fc195",
-    "html_sha256": "996c024282e05d3da3e3915545997c11e91b13620ba8876046eeb288aca15ab4"
+    "html_sha256": "28b8ec3f1324adaaec38b997f969d8c4ff55c10308ea012219089dab9d012f3f"
   },
   {
     "slug": "processors",
@@ -61,6 +61,6 @@
     "version": "2026-11-24",
     "published": "2026-11-24",
     "source_sha256": "220a3567fe28d3de80a590da4519f4df5bb03d8cc0d2b6ae1dc9792e4ac29554",
-    "html_sha256": "e245430fc52f388c899aa5de5a0c5f8c099281c10c1337981fbcf63f4dbe965e"
+    "html_sha256": "64b7d46cdc3b54b60d272e75548435ff25743eaea904cb149fb1e4a62b0d6a7c"
   }
 ]

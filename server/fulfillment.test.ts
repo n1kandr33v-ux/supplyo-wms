@@ -19,7 +19,7 @@ test("Auto prepares one durable print batch; WB label requests stay within 100 o
       return { stickers: [...body.orders].reverse().slice(incomplete ? 1 : 0).map(orderId => ({ orderId, file: "label-" + orderId, partA:"00123",partB:String(orderId) })) };
     },
   };
-  const { app, db } = await createApp({ key, wb, worker: false, testPurchases: true });
+  const { app, db, kizTick } = await createApp({ key, wb, worker: false, testPurchases: true });
   const headers: Record<string, string> = { origin: "http://127.0.0.1:8095", "x-supplyo-client": "web" };
   try {
     const registration = await app.inject({ method: "POST", url: "/api/auth/register", headers, payload: {
@@ -122,12 +122,16 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
     optionalMeta: ["sgtin", "customs_declaration"],
   };
   const added={...order,id:7002,requiredMeta:[],optionalMeta:[]};
+  let params:any;
   const foreign={...order,id:7003,warehouseId:49};
   const wb = {
     seller: async () => ({ sid: "test", name: "Test" }),
     orders: async () => [order],
     marketplace: async (_token: string, path: string, method = "GET", body?: any) => {
       calls.push(method + " " + path);
+      if(path.includes('/shipping-points?'))return {shippingPoints:[{id:7,address:'Казань',available:true},{id:8,address:'Закрыт',available:false}]};
+      if(path.endsWith('/shipping-method')){assert.equal(method,'PATCH');params=body.data[0];return {};}
+      if(path==='/api/v3/supplies/PVZ-TEST'||path==='/api/v3/supplies/WB-GI-TEST')return {done:false,...params};
       if(path.endsWith("/meta/sgtin") && method === "PUT") submittedKiz.push(...body.sgtins);
       if(path.endsWith("/trbx")) {
         if(method === "POST") {boxes += body.amount; boxCreates++; return {trbxIds: ["box-1", "box-2"]};}
@@ -142,6 +146,7 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
       }
       if (path.endsWith("/orders/new")) return { orders: [order,added,foreign] };
       if (path === "/api/v3/supplies") return { id: "WB-GI-TEST" };
+      if(path.endsWith('/order-ids'))return {orderIds:[7001]};
       if (path.includes("stickers"))
         return { stickers: [{ orderId: 7001, file: "png-test",partA:"00012",partB:"3456" }] };
       if (path === "/api/marketplace/v3/orders/meta")
@@ -151,7 +156,7 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
       return {};
     },
   };
-  const { app, db } = await createApp({
+  const { app, db, kizTick } = await createApp({
     key,
     wb,
     worker: false,
@@ -233,8 +238,11 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
     const repeat=await post("/items/7001/scan",{kiz:longCode});
     assert.equal(repeat.statusCode,200,repeat.body);
     assert.notEqual(repeat.json().printJob,scan.json().printJob,"intentional reprint needs a fresh agent job ID");
+    assert.equal(submittedKiz.length,0,"scanning does not await WB upload");
+    await kizTick();
     assert.equal(submittedKiz.at(-1),longCode.slice(0,31)+'\x1d'+longCode.slice(31,37)+'\x1d'+longCode.slice(37),"WB receives the canonical KIZ with GS separators");
     await post("/items/7001/printed");
+    await kizTick();
     await post("/supplies/WB-GI-TEST/check");
     let item = (await db.query<any>("SELECT * FROM fulfillment_items")).rows[0];
     assert.equal(item.status, "Проверяется");
@@ -242,11 +250,13 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
     for (const unverified of ["pending","optional","deadlineExceeded"]) {
       decision=unverified;
       await db.query("UPDATE api_cooldowns SET next_at=0 WHERE bucket='kiz-check:test-store'");
-      await post("/supplies/WB-GI-TEST/check");
+      await kizTick();
+    await post("/supplies/WB-GI-TEST/check");
       assert.equal((await db.query<any>("SELECT status FROM fulfillment_items WHERE id='7001'")).rows[0].status,"Проверяется",unverified+" is not positive WB validation");
     }
     decision="filled";
     await db.query("UPDATE api_cooldowns SET next_at=0 WHERE bucket='kiz-check:test-store'");
+    await kizTick();
     await post("/supplies/WB-GI-TEST/check");
     item=(await db.query<any>("SELECT * FROM fulfillment_items WHERE id='7001'")).rows[0];
     assert.equal(item.status,"Готов","WB no-check result permits shipment after printing");
@@ -271,12 +281,14 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
     await post("/items/7001/scan",{kiz:code});
     decision = "sgtinNotFound";
     await db.query("UPDATE api_cooldowns SET next_at=0 WHERE bucket='kiz-check:test-store'");
+    await kizTick();
     await post("/supplies/WB-GI-TEST/check");
     item = (await db.query<any>("SELECT * FROM fulfillment_items")).rows[0];
     assert.equal(item.status, "Ошибка КИЗ");
     decision = "sgtinIntroduced";
     assert.equal((await post("/items/7001/scan", {kiz:code})).statusCode,200);
     await db.query("UPDATE api_cooldowns SET next_at=0 WHERE bucket='kiz-check:test-store'");
+    await kizTick();
     await post("/supplies/WB-GI-TEST/check");
     item = (await db.query<any>("SELECT * FROM fulfillment_items")).rows[0];
     assert.equal(item.status, "Готов");
@@ -289,7 +301,7 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
     assert.ok(calls.includes("PATCH /api/marketplace/v3/supplies/WB-GI-TEST/orders"));
     const items=(await db.query<any>("SELECT id,status FROM fulfillment_items ORDER BY id")).rows;
     assert.deepEqual(items.map(i=>[i.id,i.status]),[["7001","Готов"],["7002","Ожидает"]],"adding preserves previous assembly results");
-    assert.equal((await append(["7002"])).statusCode,409,"cannot duplicate an order");
+    assert.equal((await append(["7002"])).statusCode,200,"retrying an append is idempotent");
     assert.equal((await post("/supplies/WB-GI-TEST/deliver")).statusCode,409,"new order must also be assembled");
     await db.query("UPDATE fulfillment_items SET printed=true,status='Готов' WHERE id='7002'");
     assert.equal((await post("/supplies/WB-GI-TEST/deliver")).statusCode, 400, "explicit destination required");
@@ -297,9 +309,11 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
     assert.equal((await post("/supplies/WB-GI-TEST/deliver", {destination:"PVZ",boxes:1.5})).statusCode,400);
     assert.equal((await post("/supplies/WB-GI-TEST/deliver", {destination:"SC",boxes:1})).statusCode,400);
     await db.query("UPDATE fulfillment_items SET decision='filled' WHERE id='7001'");
-    assert.equal((await post("/supplies/WB-GI-TEST/deliver", {destination:"SC"})).statusCode, 200,"filled permits actual delivery route");
+    const point={city:'Казань',shippingDt:'2026-12-15',shippingPointId:7};
+    assert.equal((await post("/supplies/WB-GI-TEST/deliver",{destination:"SC",...point,shippingPointId:8})).statusCode,409);
+    assert.equal((await post("/supplies/WB-GI-TEST/deliver", {...point,destination:"SC"})).statusCode, 200,"filled permits actual delivery route");
     assert.equal(boxCreates,0,"SC does not create PVZ boxes");
-    assert.equal((await post("/supplies/WB-GI-TEST/deliver", {destination:"SC"})).statusCode,409,"cannot hand over twice");
+    assert.equal((await post("/supplies/WB-GI-TEST/deliver", {...point,destination:"SC"})).statusCode,409,"cannot hand over twice");
     failLabels=true;
     assert.equal((await post("/supplies/WB-GI-TEST/labels")).statusCode,500,"empty WB response cannot be printed or cached");
     assert.equal((await db.query("SELECT 1 FROM fulfillment_shipping_labels")).rows.length,0);
@@ -318,11 +332,11 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
     await db.query("INSERT INTO fulfillment_supplies(store_id,id,name,warehouse_id) VALUES('test-store','PVZ-TEST','ПВЗ','47')");
     await db.query("UPDATE fulfillment_items SET supply_id='PVZ-TEST'");
     failDelivery = true;
-    assert.equal((await post("/supplies/PVZ-TEST/deliver",{destination:"PVZ",boxes:1})).statusCode,500);
+    assert.equal((await post("/supplies/PVZ-TEST/deliver",{...point,destination:"PVZ",boxes:1})).statusCode,500);
     assert.equal(boxes,1);
-    assert.equal((await post("/supplies/PVZ-TEST/deliver",{destination:"SC"})).statusCode,409,"cannot silently switch existing PVZ boxes to SC");
+    assert.equal((await post("/supplies/PVZ-TEST/deliver",{...point,destination:"SC"})).statusCode,409,"cannot silently switch existing PVZ boxes to SC");
     failDelivery = false;
-    assert.equal((await post("/supplies/PVZ-TEST/deliver",{destination:"PVZ",boxes:1})).statusCode,200);
+    assert.equal((await post("/supplies/PVZ-TEST/deliver",{...point,destination:"PVZ",boxes:1})).statusCode,200);
     assert.equal(boxCreates,1,"retry reuses existing WB boxes");
     const delivered=(await db.query<any>("SELECT destination,boxes,closed,delivered_at FROM fulfillment_supplies WHERE id='PVZ-TEST'")).rows[0];
     assert.equal(delivered.destination,"PVZ");assert.equal(delivered.boxes,1);assert.ok(delivered.closed && delivered.delivered_at);
@@ -332,6 +346,7 @@ test("WB assembly persists, waits for KIZ approval and blocks premature delivery
     const pvzLabels=await post("/supplies/PVZ-TEST/labels");
     assert.equal(pvzLabels.statusCode,200,pvzLabels.body);
     assert.deepEqual(pvzLabels.json().stickers,[{file:png}]);
+    assert.deepEqual(pvzLabels.json().captions,[`1/1 к. ${(await db.query<{n:number}>("SELECT count(*)::int AS n FROM fulfillment_items WHERE supply_id='PVZ-TEST'")).rows[0].n} шт.`]);
     assert.notEqual(pvzLabels.json().printJob,shipping.json().printJob,"supplies have distinct print jobs");
     assert.equal(boxCreates,1,"label retry never creates transport boxes");
     assert.equal((await append(["7003"])).statusCode,409,"closed supply cannot receive orders");

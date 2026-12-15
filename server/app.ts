@@ -1,4 +1,10 @@
+import {registerLeads} from './fulfillment-leads.ts';
+import {telegramTransport} from './telegram-trial.ts';
+import {registerKizTool} from './kiz-tool.ts';
+import {WbBatchError} from './wb-order-batches.ts';
+import {registerTelegramTrial,type TelegramTrialConfig,type TelegramTransport} from './telegram-trial.ts';
 import {registerAdmin} from './admin.ts';
+import {registerBilling,type BillingConfig,type BankTransport} from './billing.ts';
 import {registerAuthMail} from './auth-mail.ts';
 import {registerOzonInventory} from './ozon-inventory.ts';
 import {registerOzonClientMarks} from './ozon-client-marks.ts';
@@ -59,6 +65,10 @@ export async function createApp(options: {
   adminEmail?:string;
   worker?: boolean;
   testPurchases?: boolean;
+  telegramTrial?:TelegramTrialConfig;
+  telegramTransport?:TelegramTransport;
+  billing?:BillingConfig;
+  billingTransport?:BankTransport;
   emailVerification?: boolean;
   sendAuthCode?:(email:string,code:string,purpose:string)=>Promise<void>;
 }) {
@@ -66,6 +76,7 @@ export async function createApp(options: {
     wb = options.wb ?? wbClient,ozon=options.ozon??ozonClient;
   await db.exec(`
     CREATE TABLE IF NOT EXISTS users(id text PRIMARY KEY,email text UNIQUE NOT NULL,password text NOT NULL,name text NOT NULL,phone text NOT NULL);
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS accounting_enabled boolean NOT NULL DEFAULT false;
     CREATE TABLE IF NOT EXISTS subscriptions(user_id text PRIMARY KEY REFERENCES users(id),expires bigint NOT NULL DEFAULT 0,cabinet_limit integer NOT NULL DEFAULT 0);
     ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS is_test boolean NOT NULL DEFAULT false;
     CREATE TABLE IF NOT EXISTS sessions(token text PRIMARY KEY,user_id text REFERENCES users(id),expires bigint NOT NULL);
@@ -74,6 +85,7 @@ export async function createApp(options: {
     CREATE TABLE IF NOT EXISTS jobs(id text PRIMARY KEY,store_id text REFERENCES stores(id),kind text NOT NULL,status text NOT NULL DEFAULT 'queued',attempts integer NOT NULL DEFAULT 0,run_at bigint NOT NULL DEFAULT 0);
     CREATE UNIQUE INDEX IF NOT EXISTS one_active_job ON jobs(store_id) WHERE status IN ('queued','running');
     CREATE TABLE IF NOT EXISTS orders(store_id text REFERENCES stores(id),id text,article text,skus jsonb,created_at text,warehouse_id text,PRIMARY KEY(store_id,id));
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS is_b2b boolean NOT NULL DEFAULT false;
     CREATE INDEX IF NOT EXISTS orders_store_date ON orders(store_id,created_at DESC);
     CREATE TABLE IF NOT EXISTS auth_attempts(ip text PRIMARY KEY,count integer NOT NULL,reset_at bigint NOT NULL);
     CREATE TABLE IF NOT EXISTS api_cooldowns(bucket text PRIMARY KEY,next_at bigint NOT NULL);
@@ -95,7 +107,7 @@ export async function createApp(options: {
       .header("Cache-Control", "no-store")
       .header("X-Content-Type-Options", "nosniff");
     if (
-      !["GET", "HEAD"].includes(req.method) &&
+      !["GET", "HEAD"].includes(req.method) && req.url!=="/api/telegram/trial/webhook" &&
       (!allowed.includes(req.headers.origin ?? "") ||
         req.headers["x-supplyo-client"] !== "web")
     ) {
@@ -105,9 +117,10 @@ export async function createApp(options: {
     }
   });
   app.setErrorHandler((error, _req, reply) => {
-    reply.code(error instanceof InternalStockError?error.statusCode:error instanceof OzonAssemblyError?error.status:error instanceof z.ZodError ? 400 : error instanceof WbError ? 502 : 500).send({
+    if(error instanceof WbError&&error.name==='OzonError'&&error.status===429)return reply.code(429).send({error:'Ozon временно ограничил частоту запросов. Повторите через '+error.retrySeconds+' сек.',retrySeconds:error.retrySeconds});
+    reply.code(error instanceof WbBatchError?502:error instanceof InternalStockError?error.statusCode:error instanceof OzonAssemblyError?error.status:error instanceof z.ZodError ? 400 : error instanceof WbError ? 502 : 500).send({
       error:
-        error instanceof InternalStockError?error.message:error instanceof OzonAssemblyError?error.message:error instanceof z.ZodError
+        error instanceof WbBatchError?error.message:error instanceof InternalStockError?error.message:error instanceof OzonAssemblyError?error.message:error instanceof z.ZodError
           ? "Проверьте заполненные поля."
           : error instanceof WbError ? `${error.name==='OzonError'?'Ozon':'WB'} отклонил запрос (HTTP ${error.status}). Проверьте права ключа и состояние заказа. При ограничении запросов повторите позже.` : "Не удалось выполнить запрос.",
     });
@@ -230,10 +243,11 @@ export async function createApp(options: {
       [bucket, Date.now() + spacing],
     );
   }
+  registerLeads(app,db,options.telegramTransport??(options.telegramTrial?telegramTransport(options.telegramTrial.token,options.telegramTrial.fallbackIPv4):undefined));
   app.get("/api/health", async () => ({ ok: true }));
   app.addHook("preHandler", async (req, reply) => {
     if (!req.url.startsWith("/api/")) return;
-    if (req.url.startsWith("/api/auth/") || req.url === "/api/health") return;
+    if (req.url.startsWith("/api/auth/") || req.url === "/api/fulfillment-request" || req.url === "/api/health" || req.url === "/api/telegram/trial/webhook") return;
     if (!(await userId(req)))
       return reply.code(401).send({ error: "Войдите в аккаунт." });
   });
@@ -260,7 +274,12 @@ export async function createApp(options: {
       isProtected &&
       (await userId(req)) &&
       !(await entitlement(await userId(req))).active &&
-      !(await employees.memberships(await userId(req))).length
+      !await access.hasSponsored(await userId(req)) &&
+      (!(await employees.memberships(await userId(req))).length ||
+        !!(req.params as {id?:string}).id && await (async()=>{
+          const store=await access.resolve(await userId(req),(req.params as {id:string}).id);
+          return !!store&&!store.employee;
+        })())
     )
       return reply.code(403).send({
         error:
@@ -269,7 +288,7 @@ export async function createApp(options: {
       });
   });
   app.post("/api/subscription/test-purchase", async (req, reply) => {
-    if (!options.testPurchases)
+    if (!options.testPurchases || options.billing)
       return reply.code(404).send({ error: "Тестовая покупка недоступна." });
     const { plan } = z
       .object({ plan: z.enum(["solo", "start", "business", "pro"]) })
@@ -313,32 +332,40 @@ export async function createApp(options: {
     if(!changed)return reply.code(400).send({error:'Текущий пароль неверен. Проверьте его и повторите.'});
     return {ok:true};
   });
+  await registerTelegramTrial(app,db,userId,(uid,tx)=>access.count(uid,tx),options.telegramTrial,options.telegramTransport);
+  const billing=await registerBilling(app,db,userId,uid=>access.count(uid),options.billing,options.billingTransport,options.adminEmail);
+  const billingTimer=options.worker===false?null:setInterval(()=>{void billing.tick().catch(()=>{});},5000);
   const platformAdmin=await registerAdmin(app,db,userId,options.adminEmail??'');
+  registerKizTool(app,userId);
   app.get("/api/me", async (req) => ({
     admin:await platformAdmin.context(await userId(req)),
-    testPurchasesEnabled: !!options.testPurchases,
+    testPurchasesEnabled: !!options.testPurchases&&!options.billing,
+    paymentsEnabled:billing.enabled,
+    kizToolEnabled:!!(await userId(req)),
     ...(
-      await db.query<{ name: string; email: string; phone: string }>(
-        "SELECT name,email,phone FROM users WHERE id=$1",
+      await db.query<{ name: string; email: string; phone: string;accounting_enabled:boolean }>(
+        "SELECT name,email,phone,accounting_enabled FROM users WHERE id=$1",
         [await userId(req)],
       )
     ).rows[0],
     subscription: await entitlement(await userId(req)),
+    sponsoredAccess:await access.hasSponsored(await userId(req)),
     employeeAccess: (await employees.memberships(await userId(req))).map(m=>({id:m.id,name:m.warehouse.name,ownerName:m.ownerName,permissions:m.permissions})),
   }));
   app.get("/api/stores", async req => {
     const uid=await userId(req);
     const own=(await db.query(`SELECT ${safeStore},id AS cabinet_id,false AS delegated FROM stores WHERE user_id=$1 AND status<>'removed' ORDER BY id`,[uid])).rows;
-    const shared=(await db.query(`SELECT a.id,s.id AS cabinet_id,s.name,s.status,s.last_synced,s.error,s.next_sync,s.marketplace,true AS delegated,a.warehouse_name
-      FROM client_access a JOIN stores s ON s.id=a.store_id JOIN subscriptions sub ON sub.user_id=a.fulfillment_id
-      WHERE a.fulfillment_id=$1 AND a.revoked IS NULL AND sub.expires>$2 AND sub.cabinet_limit>0 ORDER BY a.accepted DESC`,[uid,Date.now()])).rows;
+    const shared=(await db.query(`SELECT a.id,s.id AS cabinet_id,s.name,s.status,s.last_synced,s.error,s.next_sync,s.marketplace,true AS delegated,a.warehouse_name,a.sponsored,a.sponsored AS employee,ARRAY['view','assembly','supplies','stocks','manage']::text[] AS permissions
+      FROM active_client_access a JOIN stores s ON s.id=a.store_id
+      WHERE a.fulfillment_id=$1 AND $2::bigint>=0 ORDER BY a.accepted DESC`,[uid,Date.now()])).rows;
+    const seats=await access.seats(uid);if(seats.limit&&!seats.ownerAssembly)for(const s of own as any[])s.permissions=['view','stocks','manage'];
     const labels=(await db.query<{store_id:string;name:string}>('SELECT store_id,name FROM store_labels WHERE user_id=$1',[uid])).rows;
     return {stores:[...own,...shared,...await employees.list(uid)].map((store:any)=>{const label=labels.find(l=>l.store_id===(store.cabinet_id||store.id));return {...store,original_name:store.name,custom_name:label?.name||null,name:label?.name||store.name}})};
   });
   app.post('/api/stores/:id/display-name',async(req,reply)=>{
     const uid=await userId(req),store=await access.resolve(uid,(req.params as {id:string}).id);
     if(!store||store.marketplace!=='ozon')return reply.code(404).send({error:'Магазин Ozon не найден.'});
-    if(store.employee)return reply.code(403).send({error:'Название клиента задаёт владелец аккаунта.'});
+    if(store.employee||store.user_id===uid||!store.scope)return reply.code(403).send({error:'Название клиента может задавать только фулфилмент для предоставленного ему доступа.'});
     const {name}=z.object({name:z.string().trim().max(150).refine(v=>!/[\u0000-\u001f]/.test(v))}).parse(req.body);
     if(name)await db.query('INSERT INTO store_labels(user_id,store_id,name) VALUES($1,$2,$3) ON CONFLICT(user_id,store_id) DO UPDATE SET name=EXCLUDED.name',[uid,store.id,name]);
     else await db.query('DELETE FROM store_labels WHERE user_id=$1 AND store_id=$2',[uid,store.id]);
@@ -454,14 +481,39 @@ export async function createApp(options: {
   await access.register(app,userId,getWarehouses,employees.dashboardScopes);
   app.get("/api/workspace/bindings",async(req,reply)=>{
     const uid=await userId(req);
-    if(!(await entitlement(uid)).active)return reply.code(403).send({error:"Настройка кабинетов склада доступна владельцу с подпиской."});
+    if(!(await entitlement(uid)).active&&!await access.hasSponsored(uid))return reply.code(403).send({error:"Настройка кабинетов склада доступна владельцу с подпиской."});
     return {options:await employees.options(uid!)};
   });
   app.get("/api/stores/:id/warehouses",async(req,reply)=>{
     const store=await access.resolve(await userId(req),(req.params as {id:string}).id);
     if (!store) return reply.code(404).send({error:"Магазин не найден."});
-    if (store.scope) return {warehouses:[{id:store.scope,name:store.warehouse_name}],scoped:true};
-    return {warehouses:await getWarehouses(store),scoped:false};
+    const allRows=store.scope?[{id:store.scope,name:store.warehouse_name}]:await getWarehouses(store);
+    const rows=(req.query as {purpose?:string}).purpose==='stocks'?await access.stockWarehouses(store,allRows):allRows;
+    const grants=(await db.query<{warehouse_id:string;name:string}>(`SELECT a.warehouse_id,coalesce(physical.name,u.name,'Фулфилмент') AS name
+      FROM client_access a JOIN users u ON u.id=a.fulfillment_id
+      LEFT JOIN LATERAL (
+        SELECT nullif(btrim(w->>'name'),'') AS name FROM workspace_documents d CROSS JOIN LATERAL jsonb_array_elements(d.data) w
+        WHERE d.user_id=a.fulfillment_id AND d.kind='warehouses' AND (
+          EXISTS(SELECT 1 FROM jsonb_array_elements(coalesce(w->'wmsScopes','[]'::jsonb)) binding WHERE binding->>'storeId'=a.id AND binding->>'warehouseId'=a.warehouse_id)
+          OR (NOT (w ? 'wmsScopes') AND jsonb_array_length(d.data)=1))
+      ) physical ON true
+      WHERE a.store_id=$1 AND a.accepted IS NOT NULL AND a.revoked IS NULL`,[store.id])).rows;
+    const stocked=(await db.query<{location:string}>('SELECT DISTINCT location FROM internal_stock_items WHERE location=ANY($1::text[])',[rows.map(w=>JSON.stringify(['store',store.id,w.id]))])).rows;
+    return {warehouses:rows.map(w=>({...w,fulfillments:[...new Set(grants.filter(g=>g.warehouse_id===w.id).map(g=>g.name))],hasInternalStock:stocked.some(s=>s.location===JSON.stringify(['store',store.id,w.id]))})),scoped:!!store.scope};
+  });
+  app.get('/api/stores/:id/client-shipments',async(req,reply)=>{
+    const uid=await userId(req),store=await access.resolve(uid,(req.params as {id:string}).id);
+    if(!store||store.user_id!==uid)return reply.code(404).send({error:'Магазин не найден.'});
+    const warehouses=await access.stockWarehouses(store,await getWarehouses(store));
+    const range=z.object({warehouse:z.string().max(150).optional(),from:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),to:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()}).parse(req.query),requested=range.warehouse;
+    if(requested&&!warehouses.some(w=>w.id===requested))return reply.code(403).send({error:'Нет доступа к складу.'});
+    const ids=warehouses.filter(w=>!requested||w.id===requested).map(w=>w.id);
+    if(store.marketplace==='ozon'){
+      const rows=(await db.query<any>(`SELECT posting_number id,status,warehouse_id,created_at created,products FROM ozon_postings WHERE store_id=$1 AND warehouse_id=ANY($2::text[]) AND ($3='' OR (created_at::timestamptz AT TIME ZONE 'Europe/Moscow')::date>=NULLIF($3,'')::date) AND ($4='' OR (created_at::timestamptz AT TIME ZONE 'Europe/Moscow')::date<=NULLIF($4,'')::date) AND status IN ('awaiting_deliver','acceptance_in_progress','delivering','delivered') ORDER BY created_at DESC LIMIT 200`,[store.id,ids,range.from||'',range.to||range.from||''])).rows;
+      return {warehouses,rows:rows.map(r=>({id:r.id,name:r.id,warehouse:warehouses.find(w=>w.id===r.warehouse_id)?.name,created:r.created,status:({awaiting_deliver:'Готово к передаче',acceptance_in_progress:'На приёмке',delivering:'Передано Ozon',delivered:'Доставлено'} as Record<string,string>)[r.status],quantity:1}))};
+    }
+    const rows=(await db.query<any>(`SELECT p.id,p.name,p.warehouse_id,p.created,p.closed,p.delivered_at,p.boxes,p.destination,(SELECT count(*)::int FROM fulfillment_items i WHERE i.store_id=p.store_id AND i.supply_id=p.id) quantity FROM fulfillment_supplies p WHERE p.store_id=$1 AND NOT p.wb_removed AND p.warehouse_id=ANY($2::text[]) AND ($3='' OR (p.created::timestamptz AT TIME ZONE 'Europe/Moscow')::date>=NULLIF($3,'')::date) AND ($4='' OR (p.created::timestamptz AT TIME ZONE 'Europe/Moscow')::date<=NULLIF($4,'')::date) ORDER BY p.created DESC NULLS LAST LIMIT 200`,[store.id,ids,range.from||'',range.to||range.from||''])).rows;
+    return {warehouses,rows:rows.map(r=>({...r,warehouse:warehouses.find(w=>w.id===r.warehouse_id)?.name,status:r.closed?'Передано WB':'В работе'}))};
   });
   app.get("/api/stores/:id/orders", async (req, reply) => {
     const store=await access.resolve(await userId(req),(req.params as {id:string}).id);
@@ -488,8 +540,8 @@ export async function createApp(options: {
     ).rows[0].count;
     const rows = (
       await db.query(
-        `SELECT id,article,skus,created_at,warehouse_id FROM orders WHERE ${where} ORDER BY created_at DESC,id LIMIT 50 OFFSET $4`,
-        [id, term, warehouse, (current - 1) * 50],
+        `SELECT id,article,skus,created_at,warehouse_id,is_b2b FROM orders WHERE ${where} ORDER BY created_at DESC,id`,
+        [id, term, warehouse],
       )
     ).rows;
     return { orders: rows, total, page: current };
@@ -503,7 +555,7 @@ export async function createApp(options: {
     const where="store_id=$1 AND ($2='' OR warehouse_id=$2) AND ($3='' OR status=$3) AND ($5='all' OR $5='new' AND status='awaiting_packaging' OR $5='deliveries' AND status<>'awaiting_packaging') AND (posting_number ILIKE $4 OR order_number ILIKE $4 OR products::text ILIKE $4)";
     const args=[store.id,store.scope||q.warehouse,q.status,'%'+q.search+'%',q.section];
     const total=(await db.query<{n:number}>(`SELECT count(*)::int n FROM ozon_postings WHERE ${where}`,args)).rows[0].n;
-    const postings=(await db.query(`SELECT posting_number,order_number,status,products,warehouse_id,created_at,shipment_date,scanit FROM ozon_postings WHERE ${where} ORDER BY CASE status WHEN 'awaiting_packaging' THEN 0 WHEN 'awaiting_deliver' THEN 1 ELSE 2 END,created_at DESC,posting_number LIMIT 50 OFFSET $6`,[...args,(q.page-1)*50])).rows;
+    const postings=(await db.query(`SELECT posting_number,order_number,status,products,warehouse_id,created_at,shipment_date,scanit FROM ozon_postings WHERE ${where} ORDER BY CASE status WHEN 'awaiting_packaging' THEN 0 WHEN 'awaiting_deliver' THEN 1 ELSE 2 END,created_at DESC,posting_number`,args)).rows;
     const marks=(await db.query<{sku:string;required:boolean|null;tnved:string|null;checked_at:number}>('SELECT sku,required,tnved,checked_at FROM ozon_product_marking WHERE store_id=$1 AND sku=ANY($2::text[])',[store.id,[...new Set(postings.flatMap((p:any)=>p.products.map((item:any)=>item.sku)))]] )).rows;
     const bySku=new Map(marks.map(m=>[m.sku,m]));
     return {postings:postings.map((p:any)=>({...p,products:p.products.map((item:any)=>{const m=bySku.get(item.sku);return {...item,marking:{required:m?.required??null,tnved:m?.tnved??null,checkedAt:m?.checked_at??null,stale:!m||Number(m.checked_at)<Date.now()-86400000}};})})),total,page:q.page};
@@ -550,6 +602,7 @@ export async function createApp(options: {
           activeBucket='ozon:'+store.id;
           const c=ozonCredentials.parse(JSON.parse(token)),seller=(!store.seller_id||job.kind==='ozon-full')?await ozon.seller(c):null;
           const warehouses=await ozon.warehouses(c);
+          if(job.kind==='connect')await employees.assignNewOwnStore(store,warehouses);
           const paid=(await db.query("SELECT 1 FROM subscriptions sub WHERE sub.expires>$2 AND sub.cabinet_limit>0 AND (sub.user_id=$1 OR EXISTS(SELECT 1 FROM client_access a WHERE a.store_id=$3 AND a.fulfillment_id=sub.user_id AND a.revoked IS NULL))",[store.user_id,Date.now(),store.id])).rows.length>0;
           const now=Date.now(),oldest=(await db.query<{oldest:string|null}>("SELECT min(created_at) oldest FROM ozon_postings WHERE store_id=$1 AND status NOT IN ('delivered','cancelled','canceled','returned')",[store.id])).rows[0]?.oldest;
           const since=new Date(Math.max(now-364*86400000,Math.min(now-30*86400000,oldest?Date.parse(oldest):now))).toISOString();
@@ -581,6 +634,7 @@ export async function createApp(options: {
             seller.name,
           ]);
         }
+        if(job.kind==='connect')await employees.assignNewOwnStore(store);
         // Connecting verifies credentials and the seller name even without WMS access.
         // Never fetch orders on the connection job for an unsubscribed account.
         if (!(await db.query("SELECT 1 FROM subscriptions sub WHERE sub.expires>$2 AND sub.cabinet_limit>0 AND (sub.user_id=$1 OR EXISTS(SELECT 1 FROM client_access a WHERE a.store_id=$3 AND a.fulfillment_id=sub.user_id AND a.revoked IS NULL))",[store.user_id,Date.now(),store.id])).rows.length) {
@@ -607,7 +661,7 @@ export async function createApp(options: {
           await tx.query("DELETE FROM orders WHERE store_id=$1", [store.id]);
           for (const order of orders)
             await tx.query(
-              "INSERT INTO orders SELECT $1,$2,$3,$4::jsonb,$5,$6 WHERE NOT EXISTS(SELECT 1 FROM fulfillment_items WHERE store_id=$1 AND id=$2 AND supply_id IS NOT NULL) ON CONFLICT DO NOTHING",
+              "INSERT INTO orders(store_id,id,article,skus,created_at,warehouse_id,is_b2b) SELECT $1,$2,$3,$4::jsonb,$5,$6,$7 WHERE NOT EXISTS(SELECT 1 FROM fulfillment_items WHERE store_id=$1 AND id=$2 AND supply_id IS NOT NULL) ON CONFLICT DO NOTHING",
               [
                 store.id,
                 String(order.id),
@@ -615,6 +669,7 @@ export async function createApp(options: {
                 JSON.stringify(order.skus),
                 order.createdAt,
                 String(order.warehouseId ?? ""),
+                order.options?.isB2B===true,
               ],
             );
           if(external&&(supplyBusy(store.id)||supplyEpoch(store.id)!==syncEpoch))throw Error("Состав поставок изменился во время синхронизации");
@@ -671,10 +726,10 @@ export async function createApp(options: {
   const ozonInventory=await registerOzonInventory(app,db,options.key,userId,access,ozon,getWarehouses,()=>internalStock.tick());
   const ozonInventoryTimer=options.worker===false?null:setInterval(()=>{void ozonInventory.tick().catch(()=>{});},1000);
   const ozonLabels=await registerOzonLabels(app,db,options.key,userId,access,ozon,options.ozonLabelRenderer);
-  const ozonLabelsTimer=options.worker===false?null:setInterval(()=>{void ozonLabels.tick().catch(()=>{});},1000);
+  const ozonLabelsTimer=options.worker===false?null:setInterval(()=>{void ozonLabels.tick().catch(()=>{});},250);
   const ozonAssembly=await registerOzonAssembly(app,db,options.key,userId,access,ozon);
   registerOzonClientMarks(app,db,userId,access);
-  const ozonAssemblyTimer=options.worker===false?null:setInterval(()=>{void ozonAssembly.tick().catch(()=>{});},1000);
+  const ozonAssemblyTimer=options.worker===false?null:setInterval(()=>{void ozonAssembly.tick().catch(()=>{});},350);
   const timer =
     options.worker === false
       ? null
@@ -696,12 +751,17 @@ export async function createApp(options: {
     await ozonAssembly.close();
     await stocks.close();
     while (running) await new Promise((r) => setTimeout(r, 20));
+    if(billingTimer)clearInterval(billingTimer);
+    await billing.close();
+    if(kizTimer)clearInterval(kizTimer);
+    await kizUploader.close();
     await db.close();
   });
-  await registerWorkspace(app, db, userId,employees,entitlement);
-  await registerFulfillment(app, db, options.key, userId, wb.marketplace, access);
+  await registerWorkspace(app, db, userId,employees,async uid=>({active:(await entitlement(uid)).active||await access.hasSponsored(uid)}));
+  const kizUploader=await registerFulfillment(app, db, options.key, userId, wb.marketplace, access);
+  const kizTimer=options.worker===false?null:setInterval(()=>{void kizUploader.tick().catch(()=>{});},1000);
   const internalStock=await registerInternalStock(app,db,userId,access,employees,getWarehouses);
   const internalTimer=options.worker===false?null:setInterval(()=>{void internalStock.tick().catch(()=>{});},1000);
   app.addHook('onClose',async()=>{if(internalTimer)clearInterval(internalTimer);await internalStock.close();});
-  return { app, db, tick, ozonInventoryTick:ozonInventory.tick,stockTick: stocks.tick,internalStockTick:internalStock.tick,ozonAssemblyTick:ozonAssembly.tick,ozonLabelTick:ozonLabels.tick };
+  return { app, db, tick,kizTick:kizUploader.tick, billingTick:billing.tick,ozonInventoryTick:ozonInventory.tick,stockTick: stocks.tick,internalStockTick:internalStock.tick,ozonAssemblyTick:ozonAssembly.tick,ozonLabelTick:ozonLabels.tick };
 }
